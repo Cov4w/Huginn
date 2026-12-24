@@ -21,3 +21,9 @@
 | 4 | 부하 및 이기종 클라이언트 검증과 운영 배포 |
 
 운영 대상은 `cova_linux`입니다. Docker Compose에서 Rust 서버, PostgreSQL, 백업 워커를 운영할 예정입니다.
+
+## 프로젝트 문서
+
+- [아키텍처 및 수용 기준](docs/TCRS_Architecture_Spec_v1.0.md)
+- [에이전트 협업 규칙](AGENTS.md)
+- [브랜치와 코드 리뷰 절차](docs/GIT_BRANCH_STRATEGY.md)
