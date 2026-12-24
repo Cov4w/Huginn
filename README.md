@@ -27,3 +27,40 @@
 - [아키텍처 및 수용 기준](docs/TCRS_Architecture_Spec_v1.0.md)
 - [에이전트 협업 규칙](AGENTS.md)
 - [브랜치와 코드 리뷰 절차](docs/GIT_BRANCH_STRATEGY.md)
+
+## Phase 0 실행
+
+Docker Compose로 저장소 루트에서 실행합니다. 초기 빌드에는 몇 분이 걸릴 수 있습니다.
+
+```sh
+docker compose up -d --build
+curl -fsS http://127.0.0.1:18765/ready
+codex mcp add huginn --url http://127.0.0.1:18765/mcp
+```
+
+다른 컴퓨터에서 Codex를 쓴다면 그 컴퓨터에서 먼저 `ssh -N -L 18765:127.0.0.1:18765 사용자@서버`를 열고 위의 마지막 명령을 실행합니다. 인증을 구현하기 전까지 포트는 서버 루프백에만 게시합니다. 테스트 데이터만 사용하세요.
+
+새 Codex 세션에서 `get_context`를 빈 인자로 호출한 뒤 아래 인자로 `start_task`를 호출합니다.
+
+```json
+{
+  "feature_key": "login",
+  "feature_title": "로그인 구현",
+  "agent_client": "codex",
+  "idempotency_key": "login-request-001",
+  "scope": [{"type": "PATH", "path": "src/auth"}]
+}
+```
+
+같은 인자로 재시도하면 동일한 작업 ID가 반환됩니다. 다른 키와 기능명으로 하위 경로를 예약하면 `SCOPE_OVERLAP` 오류가 발생합니다. 현재는 기본 프로젝트 `project-tcrs-main` 하나와 상대 경로만 지원합니다. 작업은 최대 100건이며 서버 재시작 시 모두 초기화됩니다.
+
+## 로컬 개발
+
+Rust 1.94 이상에서 다음 명령으로 검사하고 실행합니다. 같은 포트의 Compose 서비스와 동시에 실행하지 마세요.
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo run --locked -p context-server
+```
