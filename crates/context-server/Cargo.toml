@@ -10,3 +10,4 @@ axum = "0.8"
 rmcp = {version = "=3.17.0", features = ["transport-streamable-http-server"]}
 tokio = {version = "1", features = ["macros", "rt-multi-thread", "net"]}
 serde_json.workspace = true
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros"] }

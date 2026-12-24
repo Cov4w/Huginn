@@ -1,7 +1,27 @@
 services:
+  postgres:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: huginn
+      POSTGRES_USER: huginn
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "huginn", "-d", "huginn"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [internal]
   context-server:
+    networks: [default, internal]
+    depends_on:
+      postgres:
+        condition: service_healthy
     build: .
     environment:
+      DATABASE_URL: postgres://huginn:${POSTGRES_PASSWORD}@postgres/huginn
       HUGINN_BIND: 0.0.0.0:18765
     ports:
       - "127.0.0.1:18765:18765"
@@ -11,3 +31,9 @@ services:
     cap_drop: [ALL]
     read_only: true
     security_opt: ["no-new-privileges:true"]
+
+networks:
+  internal:
+    internal: true
+volumes:
+  pg_data:
