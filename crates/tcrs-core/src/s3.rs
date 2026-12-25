@@ -174,6 +174,109 @@ pub fn presign_get_url(
     Ok((url, expires_at))
 }
 
+pub struct SignedPut {
+    pub url: String,
+    pub headers: Vec<(&'static str, String)>,
+}
+
+pub fn sign_put_headers(
+    cfg: &S3Config,
+    object_key: &str,
+    payload_sha256: &str,
+    content_type: &str,
+    now: DateTime<Utc>,
+) -> std::result::Result<SignedPut, &'static str> {
+    let key = object_key.trim_start_matches('/');
+    if key.is_empty()
+        || payload_sha256.len() != 64
+        || !payload_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("INVALID_PUT_INPUT");
+    }
+    let payload_sha256 = payload_sha256.to_ascii_lowercase();
+    let payload_sha256_b64 = {
+        let raw = hex::decode(&payload_sha256).map_err(|_| "INVALID_PUT_INPUT")?;
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, raw)
+    };
+    let host = cfg.host_header()?;
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let scope = format!("{date_stamp}/{}/s3/aws4_request", cfg.region);
+    let canonical_uri = format!(
+        "/{}/{}",
+        aws_encode(&cfg.bucket, true),
+        aws_encode(key, false)
+    );
+    let signed_headers = "content-type;host;x-amz-checksum-sha256;x-amz-content-sha256;x-amz-date";
+    let canonical_headers = format!(
+        "content-type:{content_type}\nhost:{host}\nx-amz-checksum-sha256:{payload_sha256_b64}\nx-amz-content-sha256:{payload_sha256}\nx-amz-date:{amz_date}\n"
+    );
+    let canonical_request =
+        format!("PUT\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_sha256}");
+    let req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
+    let sig_key = signing_key(&cfg.secret_access_key, &date_stamp, &cfg.region);
+    let signature = hex::encode(hmac_sha256(&sig_key, string_to_sign.as_bytes()));
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+        cfg.access_key_id
+    );
+    Ok(SignedPut {
+        url: format!("{}{canonical_uri}", cfg.endpoint),
+        headers: vec![
+            ("content-type", content_type.to_owned()),
+            ("x-amz-checksum-sha256", payload_sha256_b64),
+            ("x-amz-content-sha256", payload_sha256),
+            ("x-amz-date", amz_date),
+            ("authorization", authorization),
+        ],
+    })
+}
+
+pub fn sign_head_headers(
+    cfg: &S3Config,
+    object_key: &str,
+    now: DateTime<Utc>,
+) -> std::result::Result<SignedPut, &'static str> {
+    let key = object_key.trim_start_matches('/');
+    if key.is_empty() {
+        return Err("INVALID_OBJECT_KEY");
+    }
+    let host = cfg.host_header()?;
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let scope = format!("{date_stamp}/{}/s3/aws4_request", cfg.region);
+    let canonical_uri = format!(
+        "/{}/{}",
+        aws_encode(&cfg.bucket, true),
+        aws_encode(key, false)
+    );
+    let empty_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let signed_headers = "host;x-amz-checksum-mode;x-amz-content-sha256;x-amz-date";
+    let canonical_headers = format!(
+        "host:{host}\nx-amz-checksum-mode:ENABLED\nx-amz-content-sha256:{empty_sha}\nx-amz-date:{amz_date}\n"
+    );
+    let canonical_request =
+        format!("HEAD\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{empty_sha}");
+    let req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
+    let sig_key = signing_key(&cfg.secret_access_key, &date_stamp, &cfg.region);
+    let signature = hex::encode(hmac_sha256(&sig_key, string_to_sign.as_bytes()));
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+        cfg.access_key_id
+    );
+    Ok(SignedPut {
+        url: format!("{}{canonical_uri}", cfg.endpoint),
+        headers: vec![
+            ("x-amz-checksum-mode", "ENABLED".to_owned()),
+            ("x-amz-content-sha256", empty_sha.to_owned()),
+            ("x-amz-date", amz_date),
+            ("authorization", authorization),
+        ],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,6 +317,22 @@ mod tests {
             hex::encode(aws_key),
             "dbb893acc010964918f1fd433add87c70e8b0db6be30c1fbeafefa5ec6ba8378"
         );
+        let put = sign_put_headers(
+            &cfg,
+            "backups/test/manifest.json",
+            &hex::encode(Sha256::digest(b"{}")),
+            "application/json",
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            put.url,
+            "https://acct.r2.cloudflarestorage.com/huginn-backups/backups/test/manifest.json"
+        );
+        assert!(put.headers.iter().any(|(k, v)| *k == "authorization"
+            && v.starts_with(
+                "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261225/auto/s3/aws4_request"
+            )));
     }
 
     #[test]

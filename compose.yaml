@@ -21,7 +21,9 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    build: .
+    build:
+      context: .
+      target: context-server
     environment:
       DATABASE_URL: postgres://huginn:${POSTGRES_PASSWORD}@postgres/huginn
       SERVER_PEPPER: ${SERVER_PEPPER:-}
@@ -42,6 +44,33 @@ services:
       retries: 3
       start_period: 5s
     stop_grace_period: 20s
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    cap_drop: [ALL]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+
+  backup-worker:
+    profiles: ["backup"]
+    networks: [default, internal]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    build:
+      context: .
+      target: backup-worker
+    environment:
+      DATABASE_URL: postgres://huginn:${POSTGRES_PASSWORD}@postgres/huginn
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      BACKUP_INTERVAL_SECS: ${BACKUP_INTERVAL_SECS:-10800}
+      BACKUP_ALERT_WEBHOOK_URL: ${BACKUP_ALERT_WEBHOOK_URL:-}
+    tmpfs:
+      - /tmp:size=256m
     restart: unless-stopped
     mem_limit: 256m
     cpus: 0.5
