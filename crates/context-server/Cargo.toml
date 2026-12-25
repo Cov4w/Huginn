@@ -1,5 +1,6 @@
 [package]
 name = "context-server"
+default-run = "context-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,4 +11,14 @@ axum = "0.8"
 rmcp = {version = "=3.17.0", features = ["transport-streamable-http-server"]}
 tokio = {version = "1", features = ["macros", "rt-multi-thread", "net"]}
 serde_json.workspace = true
-sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros"] }
+sqlx.workspace = true
+uuid.workspace = true
+serde.workspace = true
+hmac = "0.13"
+sha2 = "0.11"
+hex = "0.4"
+rand = "0.10"
+base64 = "0.22"
+
+[dev-dependencies]
+tower = {version = "0.5", features = ["util"]}

@@ -7,5 +7,6 @@ RUN cargo test --locked --workspace --release && cargo build --locked --release 
 
 FROM debian:bookworm-slim
 COPY --from=build /src/target/release/context-server /usr/local/bin/
+COPY --from=build /src/target/release/tcrs-admin /usr/local/bin/
 USER 65534:65534
 ENTRYPOINT ["context-server"]

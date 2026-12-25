@@ -1,0 +1,393 @@
+use super::*;
+use sqlx::Acquire;
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database via DATABASE_URL"]
+async fn postgres_schema() {
+    let db = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    MIGRATIONS.run(&db).await.unwrap();
+    MIGRATIONS.run(&db).await.unwrap();
+    assert_eq!(ready(State(db.clone())).await, Ok("ready"));
+    let mut tx = db.begin().await.unwrap();
+    sqlx::raw_sql("
+            SET LOCAL TIME ZONE 'Asia/Seoul';
+            INSERT INTO projects(slug,name,server_epoch) VALUES ('test-a','A','epoch'),('test-b','B','epoch');
+            INSERT INTO members(external_key,display_name) VALUES ('test-user','Tester');
+            INSERT INTO project_members SELECT p.id,m.id,'MEMBER',now() FROM projects p,members m WHERE p.slug='test-a' AND m.external_key='test-user';
+            INSERT INTO tasks(project_id,display_id,member_id,agent_client,feature_key,feature_title,status)
+              SELECT p.id,'TASK-0001',m.id,'codex','login','Login','STALE' FROM projects p,members m WHERE p.slug='test-a' AND m.external_key='test-user';
+        ").execute(&mut *tx).await.unwrap();
+    let correct_time: bool =
+        sqlx::query_scalar("SELECT created_at=now() FROM projects WHERE slug='test-a'")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert!(correct_time);
+    let mut savepoint = tx.begin().await.unwrap();
+    let duplicate = sqlx::query("INSERT INTO tasks(project_id,display_id,member_id,agent_client,feature_key,feature_title,status)
+          SELECT id,'TASK-0002',(SELECT id FROM members WHERE external_key='test-user'),'codex','login','Login','IN_PROGRESS' FROM projects WHERE slug='test-a'")
+          .execute(&mut *savepoint).await.unwrap_err();
+    assert!(duplicate.as_database_error().unwrap().is_unique_violation());
+    savepoint.rollback().await.unwrap();
+    let cross_project = sqlx::query("INSERT INTO task_scopes(project_id,task_id,scope_type,normalized_path)
+          SELECT b.id,t.id,'PATH','src' FROM projects b,tasks t JOIN projects a ON t.project_id=a.id WHERE b.slug='test-b' AND a.slug='test-a'")
+          .execute(&mut *tx).await.unwrap_err();
+    assert!(
+        cross_project
+            .as_database_error()
+            .unwrap()
+            .is_foreign_key_violation()
+    );
+    tx.rollback().await.unwrap();
+    db.close().await;
+    assert_eq!(ready(State(db)).await, Err(StatusCode::SERVICE_UNAVAILABLE));
+}
+
+use context_server::bootstrap;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+async fn http(
+    app: &Router,
+    method: &str,
+    url: &str,
+    key: &str,
+    idem: &str,
+    data: Value,
+) -> (u16, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(url)
+        .header("host", "localhost")
+        .header("authorization", format!("Bearer {key}"))
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .header("idempotency-key", idem)
+        .body(axum::body::Body::from(data.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status().as_u16();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| panic!("HTTP {status}: {}", String::from_utf8_lossy(&bytes))),
+    )
+}
+async fn tool(app: &Router, key: &str, name: &str, args: Value) -> Value {
+    let (status,v)=http(app,"POST","/mcp",key,"unused",json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v["result"]["structuredContent"].is_object(), "{v}");
+    v["result"]["structuredContent"].clone()
+}
+
+#[tokio::test]
+async fn transports_reject_cross_project_before_database_access() {
+    let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
+    pool.close().await;
+    let actor = Actor {
+        project: Uuid::new_v4(),
+        slug: "local".into(),
+        member: Uuid::new_v4(),
+        role: "MEMBER".into(),
+    };
+    let router = routes(pool.clone())
+        .layer(axum::Extension(actor))
+        .with_state(pool.clone());
+    let mcp = tool(
+        &router,
+        "unused",
+        "get_context",
+        json!({"project_id":"other"}),
+    )
+    .await;
+    let (status, rest) = http(
+        &router,
+        "GET",
+        "/api/v1/projects/other/context",
+        "unused",
+        "unused",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(mcp["error"]["code"], "FORBIDDEN_PROJECT");
+    assert_eq!(rest["error"]["code"], mcp["error"]["code"]);
+    for (method, suffix, payload) in [
+        (
+            "POST",
+            "start",
+            json!({"feature_key":"a","feature_title":"a","agent_client":"a","scope":[{"type":"PATH","path":"src"}]}),
+        ),
+        (
+            "PATCH",
+            "TASK-0001",
+            json!({"expected_version":1,"server_epoch":"epoch"}),
+        ),
+        (
+            "POST",
+            "TASK-0001/complete",
+            json!({"expected_version":1,"server_epoch":"epoch","summary":"done"}),
+        ),
+        (
+            "POST",
+            "TASK-0001/cancel",
+            json!({"expected_version":1,"server_epoch":"epoch","cancel_reason":"done","termination_reason":"FAILED"}),
+        ),
+        (
+            "POST",
+            "check-conflict",
+            json!({"feature_key":"a","scope":[{"type":"PATH","path":"src"}]}),
+        ),
+    ] {
+        let (status, v) = http(
+            &router,
+            method,
+            &format!("/api/v1/projects/other/tasks/{suffix}"),
+            "unused",
+            "request-1",
+            payload,
+        )
+        .await;
+        assert_eq!(status, 403, "{suffix}: {v}");
+    }
+    let closed = app(pool, None);
+    assert_eq!(
+        http(&closed, "POST", "/mcp", "unused", "unused", json!({}))
+            .await
+            .0,
+        503
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database via DATABASE_URL"]
+async fn postgres_transport_lifecycle() {
+    let db = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    MIGRATIONS.run(&db).await.unwrap();
+    let secret = Uuid::new_v4().to_string();
+    let slug = format!("p-{secret}");
+    let key = bootstrap(&db, &secret, &slug, &secret, "Owner".into(), "MEMBER")
+        .await
+        .unwrap();
+    assert_eq!(
+        bootstrap(&db, &secret, &slug, &secret, "Owner".into(), "ADMIN")
+            .await
+            .unwrap_err()
+            .code,
+        "ALREADY_BOOTSTRAPPED"
+    );
+    let peer = bootstrap(
+        &db,
+        &secret,
+        &slug,
+        &format!("other-{secret}"),
+        "Peer".into(),
+        "MEMBER",
+    )
+    .await
+    .unwrap();
+    let reader = bootstrap(
+        &db,
+        &secret,
+        &slug,
+        &format!("read-{secret}"),
+        "Reader".into(),
+        "READONLY",
+    )
+    .await
+    .unwrap();
+    let other = bootstrap(
+        &db,
+        &secret,
+        &format!("b-{secret}"),
+        &secret,
+        "Owner".into(),
+        "ADMIN",
+    )
+    .await
+    .unwrap();
+    let app = app(db.clone(), Some(secret.clone()));
+    let base = format!("/api/v1/projects/{slug}/tasks");
+    let start = format!("{base}/start");
+    let mut data = json!({"feature_key":"Auth Login","feature_title":"Log\nin\u{202e}","agent_client":"codex","scope":[{"type":"PATH","path":"./src//auth/"}]});
+    for (k, expected) in [("invalid", 401), (&other, 403), (&reader, 403)] {
+        assert_eq!(
+            http(&app, "POST", &start, k, "request-1", data.clone())
+                .await
+                .0,
+            expected
+        )
+    }
+    let (status, first) = http(&app, "POST", &start, &key, "request-1", data.clone()).await;
+    assert_eq!(status, 201, "{first}");
+    assert_eq!(first["task_id"], "TASK-0001");
+    let epoch = &first["server_epoch"];
+    data["idempotency_key"] = json!("request-1");
+    data["scope"][0]["path"] = json!("src/auth");
+    assert_eq!(tool(&app, &key, "start_task", data.clone()).await, first);
+    data["feature_key"] = json!("other");
+    assert_eq!(
+        tool(&app, &key, "start_task", data.clone()).await["error"]["code"],
+        "IDEMPOTENCY_KEY_CONFLICT"
+    );
+    data["idempotency_key"] = json!("request-2");
+    data["scope"][0]["path"] = json!("src");
+    assert_eq!(
+        tool(&app, &peer, "start_task", data.clone()).await["error"]["code"],
+        "SCOPE_OVERLAP"
+    );
+    let check = tool(
+        &app,
+        &reader,
+        "check_conflict",
+        json!({"feature_key":"other","scope":[{"type":"PATH","path":"src/auth/lib.rs"}]}),
+    )
+    .await;
+    assert_eq!(check["has_conflict"], true);
+    assert_eq!(
+        tool(&app, &other, "get_context", json!({})).await["active_tasks"],
+        json!([])
+    );
+    data["scope"][0]["path"] = json!("tests");
+    let second = tool(&app, &peer, "start_task", data.clone()).await;
+    assert_eq!(second["context_version"], 2, "{second}");
+    let url = format!("{base}/TASK-0001");
+    let mut patch = json!({"expected_version":1,"server_epoch":epoch,"status":"PAUSED"});
+    assert_eq!(
+        http(&app, "PATCH", &url, &peer, "request-3", patch.clone())
+            .await
+            .0,
+        403
+    );
+    patch["add_scopes"] = json!([{"type":"PATH","path":"tests/a"}]);
+    patch["remove_scopes"] = json!([{"type":"PATH","path":"src/auth"}]);
+    assert_eq!(
+        http(&app, "PATCH", &url, &key, "request-3", patch.clone())
+            .await
+            .0,
+        409
+    );
+    let task = tool(
+        &app,
+        &key,
+        "get_task",
+        json!({"task_id":"TASK-0001","include_events":true}),
+    )
+    .await;
+    assert_eq!(task["feature_title"], "Login");
+    assert_eq!(task["scope"][0]["path"], "src/auth");
+    assert_eq!(task["events"].as_array().unwrap().len(), 1);
+    patch["add_scopes"][0]["path"] = json!("api");
+    assert_eq!(
+        http(&app, "PATCH", &url, &key, "request-3", patch.clone())
+            .await
+            .1["task_version"],
+        2
+    );
+    assert_eq!(
+        http(&app, "PATCH", &url, &key, "request-4", patch.clone())
+            .await
+            .1["error"]["code"],
+        "TASK_VERSION_MISMATCH"
+    );
+    patch["server_epoch"] = json!("old");
+    assert_eq!(
+        http(&app, "PATCH", &url, &key, "request-4", patch).await.1["error"]["code"],
+        "SERVER_EPOCH_MISMATCH"
+    );
+    let page = tool(&app, &reader, "list_tasks", json!({"limit":1})).await;
+    assert_eq!(page["tasks"][0]["status"], "PAUSED", "{page}");
+    let cancel = json!({"server_epoch":epoch,"expected_version":1,"termination_reason":"FAILED","cancel_reason":"testing"});
+    assert_eq!(
+        http(
+            &app,
+            "POST",
+            &format!("{base}/TASK-0002/cancel"),
+            &peer,
+            "request-5",
+            cancel
+        )
+        .await
+        .1["status"],
+        "CANCELLED"
+    );
+    let next = tool(
+        &app,
+        &reader,
+        "list_tasks",
+        json!({"limit":1,"cursor":page["pagination"]["next_cursor"],"as_of_context_version":3}),
+    )
+    .await;
+    assert_eq!(next["tasks"][0]["status"], "IN_PROGRESS", "{next}");
+    let complete = json!({"server_epoch":epoch,"expected_version":2,"summary":"done","test_result":{"status":"PASSED"},"commit_hash":"a".repeat(40),"changed_files":vec!["file";51]});
+    let receipt = http(
+        &app,
+        "POST",
+        &format!("{url}/complete"),
+        &key,
+        "request-6",
+        complete.clone(),
+    )
+    .await;
+    assert_eq!(receipt.1["verification_level"], "TEST_VERIFIED");
+    assert_eq!(
+        receipt,
+        http(
+            &app,
+            "POST",
+            &format!("{url}/complete"),
+            &key,
+            "request-6",
+            complete
+        )
+        .await
+    );
+    let ctx = tool(&app, &reader, "get_context", json!({"scope_prefix":"api"})).await;
+    assert_eq!(ctx["context_version"], 5);
+    assert_eq!(ctx["completed_tasks"][0]["changed_files_total"], 51);
+    assert_eq!(ctx["_trust_boundary"], tcrs_core::TRUST);
+    assert_eq!(ctx["active_tasks"], json!([]));
+    data["idempotency_key"] = json!("request-7");
+    data["scope"] = json!([{"type":"PATH","path":"api"},{"type":"PATH","path":"tests"}]);
+    assert_eq!(
+        tool(&app, &key, "start_task", data).await["task_id"],
+        "TASK-0003"
+    );
+    sqlx::query("UPDATE tasks SET status='STALE',version=version+1 WHERE project_id=(SELECT id FROM projects WHERE slug=$1) AND display_id='TASK-0003'")
+        .bind(&slug).execute(&db).await.unwrap();
+    let stale = json!({"task_id":"TASK-0003","idempotency_key":"request-9","server_epoch":epoch,"expected_version":2,"summary":"late"});
+    assert_eq!(
+        tool(&app, &key, "complete_task", stale).await["error"]["code"],
+        "INVALID_STATE_TRANSITION"
+    );
+    let resume = json!({"task_id":"TASK-0003","idempotency_key":"request-10","server_epoch":epoch,"expected_version":2,"status":"IN_PROGRESS"});
+    assert_eq!(
+        tool(&app, &key, "update_task", resume).await["task_version"],
+        3
+    );
+    sqlx::query("UPDATE api_credentials SET revoked_at=now() WHERE project_id=(SELECT id FROM projects WHERE slug=$1) AND member_id=(SELECT id FROM members WHERE external_key=$2)")
+        .bind(&slug).bind(format!("read-{secret}")).execute(&db).await.unwrap();
+    assert_eq!(
+        http(&app, "GET", &base, &reader, "unused", json!({}))
+            .await
+            .0,
+        401
+    );
+    sqlx::query("UPDATE projects SET recovery_state='RECONCILING' WHERE slug=$1")
+        .bind(&slug)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        tool(&app, &key, "get_context", json!({})).await["read_only"],
+        true
+    );
+    assert_eq!(tool(&app,&key,"update_task",json!({"task_id":"TASK-0003","idempotency_key":"request-8","server_epoch":epoch,"expected_version":1})).await["error"]["code"],"PROJECT_RECONCILING");
+}

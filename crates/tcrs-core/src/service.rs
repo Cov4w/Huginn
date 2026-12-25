@@ -1,0 +1,529 @@
+use super::*;
+use sha2::{Digest, Sha256};
+use sqlx::{PgConnection, PgPool};
+
+#[derive(sqlx::FromRow)]
+pub(super) struct Project {
+    pub server_epoch: String,
+    pub context_version: i64,
+    pub recovery_state: String,
+    pub next_task_seq: i64,
+}
+
+fn optional(s: &mut Option<String>, max: usize) -> Result<()> {
+    if let Some(v) = s {
+        clean(v, max)?
+    }
+    Ok(())
+}
+
+impl Command {
+    fn normalize(&mut self, a: &Actor) -> Result<Option<String>> {
+        let admin = a.role == "ADMIN";
+        let (project, key) = match self {
+            Self::List(x) => (&mut x.project_id, None),
+            Self::Context(x) => (&mut x.project_id, None),
+            Self::Get(x) => {
+                require(!x.task_id.is_empty() && !x.task_id.chars().any(unsafe_char))?;
+                (&mut x.project_id, None)
+            }
+            Self::Check(x) => {
+                feature(&mut x.feature_key)?;
+                scopes(&mut x.scope, admin)?;
+                require(!x.scope.is_empty())?;
+                (&mut x.project_id, None)
+            }
+            Self::Start(x) => {
+                feature(&mut x.feature_key)?;
+                scopes(&mut x.scope, admin)?;
+                require(!x.scope.is_empty())?;
+                clean(&mut x.feature_title, 120)?;
+                clean(&mut x.agent_client, 64)?;
+                optional(&mut x.agent_model, 64)?;
+                optional(&mut x.git_branch, 128)?;
+                (&mut x.project_id, Some(&x.idempotency_key))
+            }
+            Self::Update(x) => {
+                require(matches!(
+                    x.status.as_deref(),
+                    None | Some("IN_PROGRESS" | "PAUSED")
+                ))?;
+                require(
+                    x.heartbeat_only != Some(true)
+                        || (x.status.is_none()
+                            && x.git_branch.is_none()
+                            && x.add_scopes.is_none()
+                            && x.remove_scopes.is_none()),
+                )?;
+                optional(&mut x.git_branch, 128)?;
+                if let Some(v) = &mut x.add_scopes {
+                    scopes(v, admin)?
+                }
+                if let Some(v) = &mut x.remove_scopes {
+                    scopes(v, true)?
+                }
+                (&mut x.project_id, Some(&x.idempotency_key))
+            }
+            Self::Complete(x) => {
+                clean(&mut x.summary, 300)?;
+                optional(&mut x.git_branch, 128)?;
+                if let Some(files) = &mut x.changed_files {
+                    require(files.len() <= 200)?;
+                    for f in files {
+                        *f = path(f, false)?
+                    }
+                }
+                if let Some(h) = &mut x.commit_hash {
+                    require(
+                        matches!(h.len(), 40 | 64) && h.bytes().all(|b| b.is_ascii_hexdigit()),
+                    )?;
+                    h.make_ascii_lowercase();
+                }
+                if let Some(t) = &mut x.test_result {
+                    require(matches!(t.status.as_str(), "PASSED" | "FAILED" | "NOT_RUN"))?;
+                    optional(&mut t.summary, 300)?;
+                    optional(&mut t.command, 256)?;
+                }
+                (&mut x.project_id, Some(&x.idempotency_key))
+            }
+            Self::Cancel(x) => {
+                require(matches!(
+                    x.termination_reason.as_str(),
+                    "USER_CANCEL" | "FAILED" | "RECLAIMED_STALE"
+                ))?;
+                clean(&mut x.cancel_reason, 200)?;
+                (&mut x.project_id, Some(&x.idempotency_key))
+            }
+        };
+        a.authorize(project.take().as_deref())?;
+        if let Some(k) = key {
+            require((8..=128).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_graphic()))?;
+            if a.role == "READONLY" {
+                return Err(error(403, "FORBIDDEN"));
+            }
+        }
+        Ok(key.cloned())
+    }
+}
+
+pub async fn execute(db: &PgPool, a: &Actor, mut cmd: Command) -> Result<(u16, Value)> {
+    let key = cmd.normalize(a)?;
+    let mut tx = db.begin().await?;
+    let query = if key.is_some() {
+        "SELECT server_epoch,context_version,recovery_state,next_task_seq FROM projects WHERE id=$1 FOR NO KEY UPDATE"
+    } else {
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        "SELECT server_epoch,context_version,recovery_state,next_task_seq FROM projects WHERE id=$1"
+    };
+    let mut p: Project = sqlx::query_as(query)
+        .bind(a.project)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL TIME ZONE 'UTC'")
+        .execute(&mut *tx)
+        .await?;
+    let mut body = json!({"schema_version":"1.0","_trust_boundary":TRUST,"project_id":a.project,"project_slug":a.slug,"server_epoch":p.server_epoch,"context_version":p.context_version});
+    let mut status = 200;
+    if let Some(key) = key {
+        if p.recovery_state != "NORMAL" {
+            return Err(error(503, "PROJECT_RECONCILING"));
+        }
+        let hash =
+            Sha256::digest(serde_json::to_vec(&cmd).map_err(|_| error(400, "INVALID_INPUT"))?)
+                .to_vec();
+        let replay = sqlx::query_as::<_, (Vec<u8>, i16, Value)>(
+            "SELECT request_hash,response_status,response_body FROM idempotency_keys
+             WHERE project_id=$1 AND member_id=$2 AND key=$3",
+        )
+        .bind(a.project)
+        .bind(a.member)
+        .bind(&key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((old, code, saved)) = replay {
+            if old != hash {
+                return Err(error(422, "IDEMPOTENCY_KEY_CONFLICT"));
+            }
+            if saved["server_epoch"] != p.server_epoch {
+                return Err(error(409, "SERVER_EPOCH_MISMATCH"));
+            }
+            return Ok((code as u16, saved));
+        }
+        let (id, event) = match &cmd {
+            Command::Start(x) => {
+                reject_conflicts(&mut tx, a, Some(&x.feature_key), &x.scope, None).await?;
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM tasks WHERE project_id=$1 AND member_id=$2 AND status IN
+                     ('IN_PROGRESS','PAUSED','STALE')",
+                )
+                .bind(a.project)
+                .bind(a.member)
+                .fetch_one(&mut *tx)
+                .await?;
+                if count >= 5 {
+                    return Err(error(429, "ACTIVE_TASK_LIMIT_EXCEEDED"));
+                }
+                let id = sqlx::query_scalar(
+                    "INSERT INTO
+                     tasks(project_id,display_id,member_id,agent_client,agent_model,
+                           feature_key,feature_title,
+                           git_branch,status,started_at,updated_at,last_heartbeat_at)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'IN_PROGRESS',
+                             statement_timestamp(),statement_timestamp(),statement_timestamp())
+                     RETURNING id",
+                )
+                .bind(a.project)
+                .bind(format!("TASK-{:04}", p.next_task_seq))
+                .bind(a.member)
+                .bind(&x.agent_client)
+                .bind(&x.agent_model)
+                .bind(&x.feature_key)
+                .bind(&x.feature_title)
+                .bind(&x.git_branch)
+                .fetch_one(&mut *tx)
+                .await?;
+                add(&mut tx, a, id, &x.scope).await?;
+                status = 201;
+                p.next_task_seq += 1;
+                (id, "TASK_STARTED")
+            }
+            _ => change(&mut tx, a, &p, &cmd).await?,
+        };
+        p.context_version += 1;
+        sqlx::query(
+            "UPDATE projects SET context_version=$2,next_task_seq=$3,
+             updated_at=statement_timestamp()
+             WHERE id=$1",
+        )
+        .bind(a.project)
+        .bind(p.context_version)
+        .bind(p.next_task_seq)
+        .execute(&mut *tx)
+        .await?;
+        let task: Value = sqlx::query_scalar(
+            "INSERT INTO
+             task_events(project_id,task_id,actor_member_id,event_type,context_version,
+                         payload,created_at)
+             SELECT project_id,id,$3,$4,$5,jsonb_build_object('task',task),
+                    statement_timestamp() FROM
+             task_snapshot WHERE project_id=$1 AND id=$2 RETURNING payload->'task'",
+        )
+        .bind(a.project)
+        .bind(id)
+        .bind(a.member)
+        .bind(event)
+        .bind(p.context_version)
+        .fetch_one(&mut *tx)
+        .await?;
+        body["context_version"] = json!(p.context_version);
+        body["warnings"] = json!([]);
+        for k in [
+            "task_id",
+            "task_version",
+            "status",
+            "started_at",
+            "updated_at",
+            "completed_at",
+            "verification_level",
+            "pr_merged",
+        ] {
+            body[k] = task[k].clone()
+        }
+        sqlx::query(
+            "INSERT INTO
+             idempotency_keys(project_id,member_id,key,request_hash,
+                             response_status,response_body)
+             VALUES($1,$2,$3,$4,$5,$6)",
+        )
+        .bind(a.project)
+        .bind(a.member)
+        .bind(key)
+        .bind(hash)
+        .bind(status as i16)
+        .bind(&body)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        match cmd {
+            Command::Check(x) => {
+                let hits = conflicts(&mut tx, a, Some(&x.feature_key), &x.scope, None).await?;
+                body["advisory_only"] = json!(true);
+                body["has_conflict"] = json!(!hits.is_empty());
+                body["conflicts"] = Value::Array(hits);
+            }
+            Command::Get(x) => {
+                let (id, task): (Uuid, Value) = sqlx::query_as(
+                    "SELECT id,task FROM task_snapshot WHERE project_id=$1 AND display_id=$2",
+                )
+                .bind(a.project)
+                .bind(x.task_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| error(404, "TASK_NOT_FOUND"))?;
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(task.as_object().unwrap().clone());
+                if x.include_events.unwrap_or(false) {
+                    body["events"] = Value::Array(
+                        sqlx::query_scalar(
+                            "SELECT
+                         jsonb_build_object('event_type',event_type,
+                         'context_version',context_version,
+                         'actor_member_id',actor_member_id,'created_at',created_at)
+                         FROM task_events WHERE project_id=$1 AND task_id=$2
+                         ORDER BY context_version DESC,id DESC LIMIT 20",
+                        )
+                        .bind(a.project)
+                        .bind(id)
+                        .fetch_all(&mut *tx)
+                        .await?,
+                    );
+                }
+            }
+            Command::Context(_) | Command::List(_) => {
+                context::page(&mut tx, a, &p, cmd, &mut body).await?
+            }
+            _ => unreachable!(),
+        }
+    }
+    tx.commit().await?;
+    Ok((status, body))
+}
+
+async fn conflicts(
+    db: &mut PgConnection,
+    a: &Actor,
+    feature: Option<&str>,
+    requested: &[Scope],
+    exclude: Option<Uuid>,
+) -> Result<Vec<Value>> {
+    type Reservation = (String, String, String, String, String, String);
+    let rows = sqlx::query_as::<_, Reservation>(
+        "SELECT t.display_id,m.display_name,t.status,t.feature_key,s.scope_type,s.normalized_path
+         FROM tasks t JOIN members m ON m.id=t.member_id
+         JOIN task_scopes s ON s.project_id=t.project_id AND s.task_id=t.id
+         WHERE t.project_id=$1 AND t.id IS DISTINCT FROM $2
+         AND t.status IN ('IN_PROGRESS','PAUSED','STALE') AND s.is_active
+         ORDER BY t.display_id,s.normalized_path",
+    )
+    .bind(a.project)
+    .bind(exclude)
+    .fetch_all(db)
+    .await?;
+    let mut hits = vec![];
+    for (id, name, status, key, kind, path) in rows {
+        if hits.last().is_some_and(|h: &Value| h["task_id"] == id) {
+            continue;
+        }
+        let hit = if feature == Some(&key) {
+            Some(("FEATURE_ALREADY_ACTIVE", None))
+        } else {
+            requested
+                .iter()
+                .filter(|s| s.kind == kind)
+                .find_map(|s| overlap(&kind, &path, &s.path).map(|why| (why, Some(&s.path))))
+        };
+        if let Some((why, req)) = hit {
+            hits.push(json!({"task_id":id,"member_name":name,"status":status,"feature_key":key,"conflicting_scope":path,"requested_scope":req,"conflict_kind":why}));
+        }
+    }
+    Ok(hits)
+}
+async fn reject_conflicts(
+    db: &mut PgConnection,
+    a: &Actor,
+    feature: Option<&str>,
+    requested: &[Scope],
+    exclude: Option<Uuid>,
+) -> Result<()> {
+    let hits = conflicts(db, a, feature, requested, exclude).await?;
+    if !hits.is_empty() {
+        let mut e = error(
+            409,
+            if hits
+                .iter()
+                .any(|x| x["conflict_kind"] == "FEATURE_ALREADY_ACTIVE")
+            {
+                "FEATURE_ALREADY_ACTIVE"
+            } else {
+                "SCOPE_OVERLAP"
+            },
+        );
+        e.details = json!({"conflicting_tasks":hits});
+        return Err(e);
+    }
+    Ok(())
+}
+async fn add(db: &mut PgConnection, a: &Actor, id: Uuid, v: &[Scope]) -> Result<()> {
+    for s in v {
+        sqlx::query(
+            "INSERT INTO task_scopes(project_id,task_id,scope_type,normalized_path)
+             VALUES($1,$2,$3,$4)
+             ON CONFLICT(project_id,task_id,scope_type,normalized_path) DO UPDATE
+             SET is_active=true",
+        )
+        .bind(a.project)
+        .bind(id)
+        .bind(&s.kind)
+        .bind(&s.path)
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
+}
+async fn change(
+    db: &mut PgConnection,
+    a: &Actor,
+    p: &Project,
+    cmd: &Command,
+) -> Result<(Uuid, &'static str)> {
+    let (display, version, epoch, target, branch, event) = match cmd {
+        Command::Update(x) => (
+            &x.task_id,
+            x.expected_version,
+            &x.server_epoch,
+            x.status.as_deref(),
+            x.git_branch.as_deref(),
+            "TASK_UPDATED",
+        ),
+        Command::Complete(x) => (
+            &x.task_id,
+            x.expected_version,
+            &x.server_epoch,
+            Some("COMPLETED"),
+            x.git_branch.as_deref(),
+            "TASK_COMPLETED",
+        ),
+        Command::Cancel(x) => (
+            &x.task_id,
+            x.expected_version,
+            &x.server_epoch,
+            Some("CANCELLED"),
+            None,
+            "TASK_CANCELLED",
+        ),
+        _ => unreachable!(),
+    };
+    require(version >= 1 && !display.is_empty() && !display.chars().any(unsafe_char))?;
+    if epoch != &p.server_epoch {
+        return Err(error(409, "SERVER_EPOCH_MISMATCH"));
+    }
+    let (id, member, current, from, old_branch): (Uuid, Uuid, i64, String, Option<String>) =
+        sqlx::query_as(
+            "SELECT id,member_id,version,status,git_branch FROM tasks WHERE project_id=$1 AND
+         display_id=$2 FOR UPDATE",
+        )
+        .bind(a.project)
+        .bind(display)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or_else(|| error(404, "TASK_NOT_FOUND"))?;
+    let owner = member == a.member;
+    if !owner && a.role != "ADMIN" {
+        return Err(error(403, "FORBIDDEN_NOT_OWNER"));
+    }
+    if version != current {
+        return Err(error(409, "TASK_VERSION_MISMATCH"));
+    }
+    let to = target.unwrap_or(&from);
+    transition(
+        &from,
+        to,
+        owner,
+        matches!(cmd,Command::Cancel(x) if x.termination_reason=="RECLAIMED_STALE"),
+    )?;
+    match cmd {
+        Command::Update(x) => {
+            if let Some(v) = &x.remove_scopes {
+                for s in v {
+                    let removed = sqlx::query(
+                        "DELETE FROM task_scopes WHERE project_id=$1 AND task_id=$2
+                         AND scope_type=$3 AND normalized_path=$4 AND is_active",
+                    )
+                    .bind(a.project)
+                    .bind(id)
+                    .bind(&s.kind)
+                    .bind(&s.path)
+                    .execute(&mut *db)
+                    .await?;
+                    require(removed.rows_affected() == 1)?;
+                }
+            }
+            if let Some(v) = &x.add_scopes {
+                reject_conflicts(db, a, None, v, Some(id)).await?;
+                add(db, a, id, v).await?;
+            }
+            let n: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM task_scopes WHERE project_id=$1 AND task_id=$2 AND is_active",
+            )
+            .bind(a.project)
+            .bind(id)
+            .fetch_one(&mut *db)
+            .await?;
+            require((1..=30).contains(&n))?;
+        }
+        Command::Complete(x) => {
+            let level = if x.commit_hash.is_none() {
+                "SELF_REPORTED"
+            } else if x.test_result.as_ref().is_some_and(|t| t.status == "PASSED") {
+                "TEST_VERIFIED"
+            } else if branch.or(old_branch.as_deref()).is_some() {
+                "COMMIT_VERIFIED"
+            } else {
+                "SELF_REPORTED"
+            };
+            sqlx::query(
+                "UPDATE tasks SET
+                 summary=$3,changed_files=$4,commit_hash=$5,test_result=$6,
+                 verification_level=$7 WHERE project_id=$1 AND id=$2",
+            )
+            .bind(a.project)
+            .bind(id)
+            .bind(&x.summary)
+            .bind(json!(x.changed_files.as_deref().unwrap_or_default()))
+            .bind(&x.commit_hash)
+            .bind(x.test_result.as_ref().map(|v| json!(v)))
+            .bind(level)
+            .execute(&mut *db)
+            .await?;
+        }
+        Command::Cancel(x) => {
+            sqlx::query(
+                "UPDATE tasks SET termination_reason=$3,cancel_reason=$4
+                 WHERE project_id=$1 AND id=$2",
+            )
+            .bind(a.project)
+            .bind(id)
+            .bind(&x.termination_reason)
+            .bind(&x.cancel_reason)
+            .execute(&mut *db)
+            .await?;
+        }
+        _ => unreachable!(),
+    }
+    let terminal = matches!(to, "CANCELLED" | "COMPLETED");
+    sqlx::query(
+        "UPDATE tasks SET
+         status=$3,version=version+1,git_branch=coalesce($4,git_branch),
+         updated_at=statement_timestamp(),last_heartbeat_at=statement_timestamp(),
+         completed_at=CASE
+         WHEN $5 THEN statement_timestamp() END WHERE project_id=$1 AND id=$2",
+    )
+    .bind(a.project)
+    .bind(id)
+    .bind(to)
+    .bind(branch)
+    .bind(terminal)
+    .execute(&mut *db)
+    .await?;
+    if terminal {
+        sqlx::query("UPDATE task_scopes SET is_active=false WHERE project_id=$1 AND task_id=$2")
+            .bind(a.project)
+            .bind(id)
+            .execute(db)
+            .await?;
+    }
+    Ok((id, event))
+}
