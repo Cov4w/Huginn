@@ -44,7 +44,25 @@ impl Error {
     }
 }
 impl From<sqlx::Error> for Error {
-    fn from(_: sqlx::Error) -> Self {
+    fn from(err: sqlx::Error) -> Self {
+        let sqlstate = err
+            .as_database_error()
+            .and_then(|db| db.code())
+            .map(std::borrow::Cow::into_owned);
+        let kind = match &err {
+            sqlx::Error::Database(_) => "database",
+            sqlx::Error::PoolTimedOut => "pool_timed_out",
+            sqlx::Error::PoolClosed => "pool_closed",
+            sqlx::Error::Io(_) => "io",
+            sqlx::Error::Protocol(_) => "protocol",
+            sqlx::Error::RowNotFound => "row_not_found",
+            _ => "other",
+        };
+        tracing::error!(
+            error_kind = kind,
+            sqlstate = sqlstate.as_deref().unwrap_or("none"),
+            "database operation failed"
+        );
         error(503, "DATABASE_ERROR")
     }
 }
@@ -225,6 +243,21 @@ fn feature(k: &mut String) -> Result<()> {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
     )
 }
+fn ancestors(p: &str) -> Vec<String> {
+    if p == "." {
+        return vec![".".into()];
+    }
+    let mut out = vec![".".into()];
+    let mut cur = String::new();
+    for seg in p.split('/') {
+        if !cur.is_empty() {
+            cur.push('/');
+        }
+        cur.push_str(seg);
+        out.push(cur.clone());
+    }
+    out
+}
 fn ancestor(a: &str, b: &str) -> bool {
     a == "." || b.strip_prefix(a).is_some_and(|s| s.starts_with('/'))
 }
@@ -266,6 +299,11 @@ mod tests {
             assert!(path(s, false).is_err())
         }
         assert_eq!(path("./", true).unwrap(), ".");
+        assert_eq!(ancestors("."), vec!["."]);
+        assert_eq!(
+            ancestors("src/auth/x"),
+            vec![".", "src", "src/auth", "src/auth/x"]
+        );
         for s in ["src", "src/auth", "src/auth/x", "."] {
             assert!(overlap("PATH", s, "src/auth").is_some())
         }

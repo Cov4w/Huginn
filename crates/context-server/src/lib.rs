@@ -1,11 +1,117 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
+use serde_json::{Map, Value, json};
 use sha2::Sha256;
 use sqlx::PgPool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tcrs_core::{Actor, Result, clean, error};
+use tracing::{
+    Event, Level, Metadata, Subscriber,
+    field::{Field, Visit},
+    span::{Attributes, Id, Record},
+};
 use uuid::Uuid;
 
 pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+
+pub fn max_connections() -> u32 {
+    parse_max_connections(std::env::var("DATABASE_MAX_CONNECTIONS").ok().as_deref())
+}
+
+fn parse_max_connections(raw: Option<&str>) -> u32 {
+    raw.and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|n| (1..=100).contains(n))
+        .unwrap_or(20)
+}
+
+struct JsonVisitor(Map<String, Value>);
+impl JsonVisitor {
+    fn sensitive(name: &str) -> bool {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "authorization" | "api_key" | "key" | "pepper" | "token" | "password" | "secret"
+        )
+    }
+    fn insert_name(&mut self, name: &str, value: Value) {
+        let val = if Self::sensitive(name) {
+            Value::String("[REDACTED]".into())
+        } else {
+            value
+        };
+        self.0.insert(name.to_owned(), val);
+    }
+    fn insert(&mut self, field: &Field, value: Value) {
+        self.insert_name(field.name(), value);
+    }
+}
+impl Visit for JsonVisitor {
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.insert(field, json!(value));
+    }
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.insert(field, json!(value));
+    }
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.insert(field, json!(value));
+    }
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.insert(field, json!(value));
+    }
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.insert(field, json!(format!("{value:?}")));
+    }
+}
+
+struct JsonSubscriber {
+    next_id: AtomicU64,
+    max_level: Level,
+}
+impl Subscriber for JsonSubscriber {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        *metadata.level() <= self.max_level
+            && (metadata.target().starts_with("context_server")
+                || metadata.target().starts_with("tcrs_core"))
+    }
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn event(&self, event: &Event<'_>) {
+        let meta = event.metadata();
+        if !self.enabled(meta) {
+            return;
+        }
+        let mut fields = Map::new();
+        fields.insert("ts".into(), json!(Utc::now().to_rfc3339()));
+        fields.insert("level".into(), json!(meta.level().as_str()));
+        fields.insert("target".into(), json!(meta.target()));
+        let mut visitor = JsonVisitor(fields);
+        event.record(&mut visitor);
+        eprintln!("{}", Value::Object(visitor.0));
+    }
+    fn enter(&self, _: &Id) {}
+    fn exit(&self, _: &Id) {}
+}
+
+pub fn init_logging() {
+    let max_level = match std::env::var("HUGINN_LOG_LEVEL")
+        .unwrap_or_else(|_| "INFO".into())
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "ERROR" => Level::ERROR,
+        "WARN" => Level::WARN,
+        "DEBUG" => Level::DEBUG,
+        "TRACE" => Level::TRACE,
+        _ => Level::INFO,
+    };
+    let _ = tracing::subscriber::set_global_default(JsonSubscriber {
+        next_id: AtomicU64::new(1),
+        max_level,
+    });
+}
 
 pub fn pepper() -> Option<String> {
     std::env::var("SERVER_PEPPER")
@@ -124,5 +230,23 @@ mod tests {
             hex::encode(digest(&"\x0b".repeat(20), "Hi There")),
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
         );
+    }
+    #[test]
+    fn pool_size_parsing() {
+        assert_eq!(parse_max_connections(None), 20);
+        assert_eq!(parse_max_connections(Some("12")), 12);
+        assert_eq!(parse_max_connections(Some("0")), 20);
+        assert_eq!(parse_max_connections(Some("101")), 20);
+        assert_eq!(parse_max_connections(Some("abc")), 20);
+    }
+    #[test]
+    fn sensitive_log_fields_are_redacted() {
+        let mut visitor = JsonVisitor(Map::new());
+        visitor.insert_name("Authorization", json!("Bearer secret-token"));
+        visitor.insert_name("pepper", json!("super-secret"));
+        visitor.insert_name("project", json!("tcrs-main"));
+        assert_eq!(visitor.0["Authorization"], json!("[REDACTED]"));
+        assert_eq!(visitor.0["pepper"], json!("[REDACTED]"));
+        assert_eq!(visitor.0["project"], json!("tcrs-main"));
     }
 }

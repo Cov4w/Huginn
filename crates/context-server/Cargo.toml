@@ -9,7 +9,9 @@ rust-version.workspace = true
 tcrs-core = { path = "../tcrs-core" }
 axum = "0.8"
 rmcp = {version = "=3.17.0", features = ["transport-streamable-http-server"]}
-tokio = {version = "1", features = ["macros", "rt-multi-thread", "net"]}
+tokio = {version = "1", features = ["macros", "rt-multi-thread", "net", "time", "signal"]}
+tracing = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
 serde_json.workspace = true
 sqlx.workspace = true
 uuid.workspace = true

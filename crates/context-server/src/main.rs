@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use context_server::{MIGRATIONS, authenticate, pepper};
+use context_server::{MIGRATIONS, authenticate, init_logging, max_connections, pepper};
 use rmcp::{
     ServerHandler,
     handler::server::{router::tool::ToolRouter, tool::Extension, wrapper::Parameters},
@@ -21,7 +21,11 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tcrs_core::{
     Actor, Cancel, Check, Command, Complete, Context, Error, Get, List, Start, Update, error,
     execute,
@@ -136,20 +140,82 @@ async fn ready(State(pool): State<PgPool>) -> Result<&'static str, StatusCode> {
     Ok("ready")
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("shutdown signal received, draining requests");
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    init_logging();
     let url = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required")?;
+    let max_conns = max_connections();
     let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .acquire_timeout(std::time::Duration::from_secs(3))
+        .max_connections(max_conns)
+        .acquire_timeout(Duration::from_secs(3))
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET statement_timeout = '5s'")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
         .connect(&url)
         .await?;
     MIGRATIONS.run(&pool).await?;
 
-    let app = app(pool, pepper());
+    let app = app(pool.clone(), pepper());
     let addr = std::env::var("HUGINN_BIND").unwrap_or_else(|_| "127.0.0.1:18765".into());
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    tracing::info!(bind = %addr, max_connections = max_conns, "context-server listening");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let signal = async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(());
+    };
+    let mut serve = std::pin::pin!(std::future::IntoFuture::into_future(
+        axum::serve(listener, app).with_graceful_shutdown(signal)
+    ));
+    let drain_budget = Duration::from_secs(15);
+    let mut drain_started = None;
+    tokio::select! {
+        res = &mut serve => { res?; }
+        _ = shutdown_rx => {
+            let started = Instant::now();
+            drain_started = Some(started);
+            match tokio::time::timeout(drain_budget, &mut serve).await {
+                Ok(res) => res?,
+                Err(_) => tracing::warn!("graceful shutdown drain timed out after 15s"),
+            }
+        }
+    }
+    let close_budget = drain_started
+        .map(|s| drain_budget.saturating_sub(s.elapsed()))
+        .unwrap_or(Duration::from_secs(5));
+    if tokio::time::timeout(close_budget, pool.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!("database pool close timed out during shutdown");
+    }
+    tracing::info!("context-server stopped");
     Ok(())
 }
 
@@ -184,9 +250,24 @@ fn app(pool: PgPool, secret: Option<String>) -> Router {
             (pool.clone(), secret.map(Arc::<str>::from)),
             auth,
         ))
+        .layer(middleware::from_fn(|req, next| {
+            request_timeout(Duration::from_secs(10), req, next)
+        }))
         .route("/health", get(|| async { "ok" }))
         .route("/ready", get(ready))
         .with_state(pool)
+}
+
+async fn request_timeout(limit: Duration, req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    match tokio::time::timeout(limit, next.run(req)).await {
+        Ok(res) => res,
+        Err(_) => {
+            tracing::warn!(method = %method, path = %path, status = 504, "request timed out");
+            failure(error(504, "REQUEST_TIMEOUT"))
+        }
+    }
 }
 
 async fn auth(
@@ -194,28 +275,52 @@ async fn auth(
     mut req: Request,
     next: Next,
 ) -> Response {
+    let started = Instant::now();
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
     if req.headers().contains_key("origin") || req.headers().contains_key("mcp-session-id") {
+        tracing::warn!(method = %method, path = %path, status = 403, "rejected forbidden header");
         return failure(error(403, "FORBIDDEN"));
     }
     let Some(pepper) = secret else {
+        tracing::error!(method = %method, path = %path, status = 503, "SERVER_PEPPER unavailable");
         return failure(error(503, "AUTH_UNAVAILABLE"));
     };
     let Some(key) = req.headers_mut().remove("authorization") else {
+        tracing::warn!(method = %method, path = %path, status = 401, "missing authorization header");
         return failure(error(401, "UNAUTHORIZED"));
     };
     let Some(key) = key.to_str().ok().and_then(|s| s.strip_prefix("Bearer ")) else {
+        tracing::warn!(method = %method, path = %path, status = 401, "malformed bearer header");
         return failure(error(401, "UNAUTHORIZED"));
     };
     match authenticate(&db, &pepper, key).await {
         Ok(actor) => {
+            let project = actor.slug.clone();
+            let member = actor.member;
             req.extensions_mut().insert(actor);
             let (parts, body) = req.into_parts();
             let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
+                tracing::warn!(method = %method, path = %path, project = %project, member = %member, status = 413, "payload too large");
                 return failure(error(413, "PAYLOAD_TOO_LARGE"));
             };
-            next.run(Request::from_parts(parts, bytes.into())).await
+            let res = next.run(Request::from_parts(parts, bytes.into())).await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            tracing::info!(
+                method = %method,
+                path = %path,
+                project = %project,
+                member = %member,
+                status = res.status().as_u16(),
+                elapsed_ms,
+                "request completed"
+            );
+            res
         }
-        Err(e) => failure(e),
+        Err(e) => {
+            tracing::warn!(method = %method, path = %path, status = e.status, code = e.code, "authentication failed");
+            failure(e)
+        }
     }
 }
 
