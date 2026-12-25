@@ -4,7 +4,14 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
 use sqlx::PgPool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use tcrs_core::{Actor, Result, clean, error};
 use tracing::{
     Event, Level, Metadata, Subscriber,
@@ -113,6 +120,108 @@ pub fn init_logging() {
     });
 }
 
+pub fn allowed_origins() -> HashSet<String> {
+    parse_allowed_origins(std::env::var("HUGINN_ALLOWED_ORIGINS").ok().as_deref())
+}
+
+fn parse_allowed_origins(raw: Option<&str>) -> HashSet<String> {
+    raw.map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+struct Bucket {
+    tokens: f64,
+    last: Instant,
+}
+
+struct LimiterState {
+    buckets: HashMap<(Uuid, bool), Bucket>,
+    last_prune: Instant,
+}
+
+pub struct RateLimiter {
+    state: Mutex<LimiterState>,
+    read_cap: f64,
+    write_cap: f64,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RateLimiter {
+    pub fn new() -> Self {
+        Self::with_bursts(20.0, 5.0)
+    }
+
+    pub fn with_bursts(read_cap: f64, write_cap: f64) -> Self {
+        Self {
+            state: Mutex::new(LimiterState {
+                buckets: HashMap::new(),
+                last_prune: Instant::now(),
+            }),
+            read_cap,
+            write_cap,
+        }
+    }
+
+    /// Per-API-key token bucket:
+    /// - read:  60 req/min (1.0/s), burst 20
+    /// - write: 20 req/min (1/3/s), burst 5
+    pub fn check(&self, credential_id: Uuid, is_write: bool) -> std::result::Result<(), u64> {
+        self.check_at(credential_id, is_write, Instant::now())
+    }
+
+    fn check_at(
+        &self,
+        credential_id: Uuid,
+        is_write: bool,
+        now: Instant,
+    ) -> std::result::Result<(), u64> {
+        const MAX_BUCKETS: usize = 10_000;
+        let (cap, rate) = if is_write {
+            (self.write_cap, 20.0_f64 / 60.0_f64)
+        } else {
+            (self.read_cap, 1.0_f64)
+        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.buckets.len() >= MAX_BUCKETS
+            && now.saturating_duration_since(st.last_prune) >= Duration::from_secs(60)
+        {
+            let stale = Duration::from_secs(300);
+            st.buckets
+                .retain(|_, b| now.saturating_duration_since(b.last) < stale);
+            st.last_prune = now;
+        }
+        let key = (credential_id, is_write);
+        if !st.buckets.contains_key(&key) && st.buckets.len() >= MAX_BUCKETS {
+            return Err(1);
+        }
+        let b = st.buckets.entry(key).or_insert_with(|| Bucket {
+            tokens: cap,
+            last: now,
+        });
+        let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
+        b.tokens = (b.tokens + elapsed * rate).min(cap);
+        b.last = now;
+        if b.tokens >= 1.0 {
+            b.tokens -= 1.0;
+            Ok(())
+        } else {
+            let wait = ((1.0 - b.tokens) / rate).ceil().max(1.0) as u64;
+            Err(wait)
+        }
+    }
+}
+
 pub fn pepper() -> Option<String> {
     std::env::var("SERVER_PEPPER")
         .ok()
@@ -208,9 +317,157 @@ pub async fn bootstrap(
     Ok(raw)
 }
 
-pub async fn authenticate(db: &PgPool, pepper: &str, key: &str) -> Result<Actor> {
-    sqlx::query_as(
-        "SELECT p.id AS project,p.slug,m.id AS member,pm.role FROM api_credentials c
+fn generate_raw_key() -> (String, String) {
+    let prefix = hex::encode(rand::random::<[u8; 4]>());
+    let raw = format!(
+        "tcrs_live_{prefix}_{}",
+        URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
+    );
+    (prefix, raw)
+}
+
+pub async fn issue_key(
+    db: &PgPool,
+    pepper: &str,
+    slug: &str,
+    external: &str,
+    mut label: String,
+    expires_days: Option<i32>,
+) -> Result<String> {
+    clean(&mut label, 80)?;
+    if pepper.trim().len() < 32 || expires_days.is_some_and(|d| !(1..=3650).contains(&d)) {
+        return Err(error(400, "INVALID_INPUT"));
+    }
+    let Some((project, member)): Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT pm.project_id, pm.member_id
+         FROM project_members pm
+         JOIN projects p ON p.id = pm.project_id
+         JOIN members m ON m.id = pm.member_id
+         WHERE p.slug = $1 AND m.external_key = $2 AND m.is_active",
+    )
+    .bind(slug)
+    .bind(external)
+    .fetch_optional(db)
+    .await?
+    else {
+        return Err(error(404, "MEMBER_NOT_FOUND"));
+    };
+    let (prefix, raw) = generate_raw_key();
+    sqlx::query(
+        "INSERT INTO api_credentials(project_id,member_id,label,key_prefix,key_hmac,expires_at)
+         VALUES($1,$2,$3,$4,$5,CASE WHEN $6::int IS NOT NULL THEN NOW() + make_interval(days => $6) END)",
+    )
+    .bind(project)
+    .bind(member)
+    .bind(label)
+    .bind(prefix)
+    .bind(digest(pepper, &raw))
+    .bind(expires_days)
+    .execute(db)
+    .await?;
+    Ok(raw)
+}
+
+pub async fn revoke_key(db: &PgPool, slug: &str, key_prefix: &str) -> Result<()> {
+    if key_prefix.len() != 8 || !key_prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(error(400, "INVALID_INPUT"));
+    }
+    let mut tx = db.begin().await?;
+    let res = sqlx::query(
+        "UPDATE api_credentials c
+         SET revoked_at = NOW()
+         FROM projects p
+         WHERE c.project_id = p.id
+           AND p.slug = $1
+           AND c.key_prefix = $2
+           AND c.revoked_at IS NULL",
+    )
+    .bind(slug)
+    .bind(key_prefix.to_ascii_lowercase())
+    .execute(&mut *tx)
+    .await?;
+    match res.rows_affected() {
+        0 => Err(error(404, "CREDENTIAL_NOT_FOUND")),
+        1 => {
+            tx.commit().await?;
+            Ok(())
+        }
+        _ => {
+            tx.rollback().await?;
+            Err(error(409, "AMBIGUOUS_KEY_PREFIX"))
+        }
+    }
+}
+
+/// Zero-downtime rotation: issues a new key immediately and caps existing active keys
+/// for that (project, member) to expire within 24 hours (overlap window).
+pub async fn rotate_key(
+    db: &PgPool,
+    pepper: &str,
+    slug: &str,
+    external: &str,
+    mut label: String,
+    expires_days: Option<i32>,
+) -> Result<String> {
+    clean(&mut label, 80)?;
+    if pepper.trim().len() < 32 || expires_days.is_some_and(|d| !(1..=3650).contains(&d)) {
+        return Err(error(400, "INVALID_INPUT"));
+    }
+    let mut tx = db.begin().await?;
+    let Some((project, member)): Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT pm.project_id, pm.member_id
+         FROM project_members pm
+         JOIN projects p ON p.id = pm.project_id
+         JOIN members m ON m.id = pm.member_id
+         WHERE p.slug = $1 AND m.external_key = $2 AND m.is_active
+         FOR UPDATE OF pm",
+    )
+    .bind(slug)
+    .bind(external)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Err(error(404, "MEMBER_NOT_FOUND"));
+    };
+    sqlx::query(
+        "UPDATE api_credentials
+         SET expires_at = LEAST(COALESCE(expires_at, NOW() + INTERVAL '24 hours'), NOW() + INTERVAL '24 hours')
+         WHERE project_id = $1 AND member_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(project)
+    .bind(member)
+    .execute(&mut *tx)
+    .await?;
+    let (prefix, raw) = generate_raw_key();
+    sqlx::query(
+        "INSERT INTO api_credentials(project_id,member_id,label,key_prefix,key_hmac,expires_at)
+         VALUES($1,$2,$3,$4,$5,CASE WHEN $6::int IS NOT NULL THEN NOW() + make_interval(days => $6) END)",
+    )
+    .bind(project)
+    .bind(member)
+    .bind(label)
+    .bind(prefix)
+    .bind(digest(pepper, &raw))
+    .bind(expires_days)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(raw)
+}
+
+#[derive(sqlx::FromRow)]
+struct AuthRow {
+    credential_id: Uuid,
+    project: Uuid,
+    slug: String,
+    member: Uuid,
+    role: String,
+}
+
+pub async fn authenticate(db: &PgPool, pepper: &str, key: &str) -> Result<(Actor, Uuid)> {
+    let row: AuthRow = sqlx::query_as(
+        "SELECT c.id AS credential_id,p.id AS project,p.slug,m.id AS member,pm.role
+         FROM api_credentials c
          JOIN project_members pm USING(project_id,member_id)
          JOIN projects p ON p.id=c.project_id JOIN members m ON m.id=c.member_id
          WHERE c.key_hmac=$1 AND m.is_active AND c.revoked_at IS NULL AND (c.expires_at IS NULL
@@ -219,7 +476,16 @@ pub async fn authenticate(db: &PgPool, pepper: &str, key: &str) -> Result<Actor>
     .bind(digest(pepper, key))
     .fetch_optional(db)
     .await?
-    .ok_or_else(|| error(401, "UNAUTHORIZED"))
+    .ok_or_else(|| error(401, "UNAUTHORIZED"))?;
+    Ok((
+        Actor {
+            project: row.project,
+            slug: row.slug,
+            member: row.member,
+            role: row.role,
+        },
+        row.credential_id,
+    ))
 }
 #[cfg(test)]
 mod tests {
@@ -248,5 +514,38 @@ mod tests {
         assert_eq!(visitor.0["Authorization"], json!("[REDACTED]"));
         assert_eq!(visitor.0["pepper"], json!("[REDACTED]"));
         assert_eq!(visitor.0["project"], json!("tcrs-main"));
+    }
+    #[test]
+    fn origin_allowlist_parsing() {
+        assert!(parse_allowed_origins(None).is_empty());
+        let set = parse_allowed_origins(Some(" https://a.example.com , https://b.example.com, "));
+        assert_eq!(set.len(), 2);
+        assert!(set.contains("https://a.example.com"));
+        assert!(set.contains("https://b.example.com"));
+    }
+    #[test]
+    fn rate_limiter_enforces_read_and_write_bursts() {
+        let limiter = RateLimiter::new();
+        let k1 = Uuid::new_v4();
+        let k2 = Uuid::new_v4();
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            assert!(limiter.check_at(k1, true, t0).is_ok());
+        }
+        let wait = limiter.check_at(k1, true, t0).unwrap_err();
+        assert!(wait >= 1);
+        // Different key is unaffected
+        assert!(limiter.check_at(k2, true, t0).is_ok());
+        // Read bucket is separate (burst 20)
+        for _ in 0..20 {
+            assert!(limiter.check_at(k1, false, t0).is_ok());
+        }
+        assert!(limiter.check_at(k1, false, t0).is_err());
+        // After 3s, 1 write token refills (20/min = 1 per 3s)
+        assert!(
+            limiter
+                .check_at(k1, true, t0 + Duration::from_secs(3))
+                .is_ok()
+        );
     }
 }

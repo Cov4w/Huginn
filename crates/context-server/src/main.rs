@@ -9,7 +9,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use context_server::{MIGRATIONS, authenticate, init_logging, max_connections, pepper};
+use context_server::{
+    MIGRATIONS, RateLimiter, allowed_origins, authenticate, init_logging, max_connections, pepper,
+};
 use rmcp::{
     ServerHandler,
     handler::server::{router::tool::ToolRouter, tool::Extension, wrapper::Parameters},
@@ -22,7 +24,9 @@ use rmcp::{
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    io::{Read, Write},
+    net::TcpStream,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -132,12 +136,56 @@ impl ServerHandler for Huginn {
     }
 }
 
-async fn ready(State(pool): State<PgPool>) -> Result<&'static str, StatusCode> {
+async fn ready(pool: &PgPool, auth_ready: bool) -> Result<&'static str, StatusCode> {
+    if !auth_ready {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     sqlx::query("SELECT 1")
-        .execute(&pool)
+        .execute(pool)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok("ready")
+}
+
+fn run_healthcheck() -> std::process::ExitCode {
+    let bind = std::env::var("HUGINN_BIND").unwrap_or_else(|_| "127.0.0.1:18765".into());
+    let Ok(port) = bind.rsplit(':').next().unwrap_or("18765").parse::<u16>() else {
+        return std::process::ExitCode::FAILURE;
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) =
+        TcpStream::connect_timeout(&addr, deadline.saturating_duration_since(Instant::now()))
+    else {
+        return std::process::ExitCode::FAILURE;
+    };
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero()
+        || stream.set_write_timeout(Some(rem)).is_err()
+        || stream
+            .write_all(b"GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .is_err()
+    {
+        return std::process::ExitCode::FAILURE;
+    }
+    let mut buf = [0u8; 64];
+    let mut total = 0usize;
+    while total < 12 {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() || stream.set_read_timeout(Some(rem)).is_err() {
+            return std::process::ExitCode::FAILURE;
+        }
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => return std::process::ExitCode::FAILURE,
+        }
+    }
+    if total >= 12 && buf[..total].starts_with(b"HTTP/1.1 200") {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
 }
 
 async fn shutdown_signal() {
@@ -163,6 +211,13 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--healthcheck") {
+        std::process::exit(if run_healthcheck() == std::process::ExitCode::SUCCESS {
+            0
+        } else {
+            1
+        });
+    }
     init_logging();
     let url = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required")?;
     let max_conns = max_connections();
@@ -181,7 +236,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     MIGRATIONS.run(&pool).await?;
 
-    let app = app(pool.clone(), pepper());
+    let app = app_with_config(pool.clone(), pepper(), allowed_origins());
     let addr = std::env::var("HUGINN_BIND").unwrap_or_else(|_| "127.0.0.1:18765".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(bind = %addr, max_connections = max_conns, "context-server listening");
@@ -287,18 +342,65 @@ fn routes(pool: PgPool) -> Router<PgPool> {
         .route_service("/mcp", mcp)
 }
 
+#[derive(Clone)]
+struct AuthState {
+    db: PgPool,
+    secret: Option<Arc<str>>,
+    origins: Arc<HashSet<String>>,
+    limiter: Arc<RateLimiter>,
+}
+
+#[cfg(test)]
 fn app(pool: PgPool, secret: Option<String>) -> Router {
+    app_with_config(pool, secret, HashSet::new())
+}
+
+fn app_with_config(pool: PgPool, secret: Option<String>, origins: HashSet<String>) -> Router {
+    app_with_limiter(pool, secret, origins, RateLimiter::new())
+}
+
+fn app_with_limiter(
+    pool: PgPool,
+    secret: Option<String>,
+    origins: HashSet<String>,
+    limiter: RateLimiter,
+) -> Router {
+    let auth_ready = secret.is_some()
+        || std::env::var("HUGINN_ALLOW_UNCONFIGURED_READY").as_deref() == Ok("true");
+    let ready_pool = pool.clone();
+    let state = AuthState {
+        db: pool.clone(),
+        secret: secret.map(Arc::<str>::from),
+        origins: Arc::new(origins),
+        limiter: Arc::new(limiter),
+    };
     routes(pool.clone())
-        .layer(middleware::from_fn_with_state(
-            (pool.clone(), secret.map(Arc::<str>::from)),
-            auth,
-        ))
+        .layer(middleware::from_fn_with_state(state, auth))
         .layer(middleware::from_fn(|req, next| {
             request_timeout(Duration::from_secs(10), req, next)
         }))
         .route("/health", get(|| async { "ok" }))
-        .route("/ready", get(ready))
+        .route(
+            "/ready",
+            get(move || {
+                let pool = ready_pool.clone();
+                async move { ready(&pool, auth_ready).await }
+            }),
+        )
         .with_state(pool)
+}
+
+fn is_write_request(method: &Method, path: &str, body: &[u8]) -> bool {
+    if path == "/mcp" && *method == Method::POST {
+        return serde_json::from_slice::<Value>(body).ok().is_some_and(|v| {
+            v["method"] == "tools/call"
+                && matches!(
+                    v["params"]["name"].as_str(),
+                    Some("start_task" | "update_task" | "complete_task" | "cancel_task")
+                )
+        });
+    }
+    !(*method == Method::GET || path.ends_with("/check-conflict"))
 }
 
 async fn request_timeout(limit: Duration, req: Request, next: Next) -> Response {
@@ -313,19 +415,27 @@ async fn request_timeout(limit: Duration, req: Request, next: Next) -> Response 
     }
 }
 
-async fn auth(
-    State((db, secret)): State<(PgPool, Option<Arc<str>>)>,
-    mut req: Request,
-    next: Next,
-) -> Response {
+async fn auth(State(state): State<AuthState>, mut req: Request, next: Next) -> Response {
     let started = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
-    if req.headers().contains_key("origin") || req.headers().contains_key("mcp-session-id") {
-        tracing::warn!(method = %method, path = %path, status = 403, "rejected forbidden header");
+    if req.headers().contains_key("mcp-session-id") {
+        tracing::warn!(method = %method, path = %path, status = 403, "rejected mcp-session-id header");
         return failure(error(403, "FORBIDDEN"));
     }
-    let Some(pepper) = secret else {
+    let mut origins = req.headers().get_all("origin").iter();
+    if let Some(first) = origins.next() {
+        let allowed = origins.next().is_none()
+            && first
+                .to_str()
+                .ok()
+                .is_some_and(|v| state.origins.contains(v));
+        if !allowed {
+            tracing::warn!(method = %method, path = %path, status = 403, "rejected disallowed origin");
+            return failure(error(403, "FORBIDDEN"));
+        }
+    }
+    let Some(pepper) = state.secret.as_deref() else {
         tracing::error!(method = %method, path = %path, status = 503, "SERVER_PEPPER unavailable");
         return failure(error(503, "AUTH_UNAVAILABLE"));
     };
@@ -337,8 +447,8 @@ async fn auth(
         tracing::warn!(method = %method, path = %path, status = 401, "malformed bearer header");
         return failure(error(401, "UNAUTHORIZED"));
     };
-    match authenticate(&db, &pepper, key).await {
-        Ok(actor) => {
+    match authenticate(&state.db, pepper, key).await {
+        Ok((actor, credential_id)) => {
             let project = actor.slug.clone();
             let member = actor.member;
             req.extensions_mut().insert(actor);
@@ -347,6 +457,25 @@ async fn auth(
                 tracing::warn!(method = %method, path = %path, project = %project, member = %member, status = 413, "payload too large");
                 return failure(error(413, "PAYLOAD_TOO_LARGE"));
             };
+            let is_write = is_write_request(&method, &path, &bytes);
+            if let Err(retry_after) = state.limiter.check(credential_id, is_write) {
+                tracing::warn!(
+                    method = %method,
+                    path = %path,
+                    project = %project,
+                    member = %member,
+                    is_write,
+                    retry_after,
+                    status = 429,
+                    "rate limit exceeded"
+                );
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", retry_after.to_string())],
+                    Json(error(429, "RATE_LIMITED").body()),
+                )
+                    .into_response();
+            }
             let res = next.run(Request::from_parts(parts, bytes.into())).await;
             let elapsed_ms = started.elapsed().as_millis() as u64;
             tracing::info!(

@@ -9,7 +9,11 @@ async fn postgres_schema() {
         .unwrap();
     MIGRATIONS.run(&db).await.unwrap();
     MIGRATIONS.run(&db).await.unwrap();
-    assert_eq!(ready(State(db.clone())).await, Ok("ready"));
+    assert_eq!(ready(&db, true).await, Ok("ready"));
+    assert_eq!(
+        ready(&db, false).await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
     let mut tx = db.begin().await.unwrap();
     sqlx::raw_sql("
             SET LOCAL TIME ZONE 'Asia/Seoul';
@@ -42,10 +46,10 @@ async fn postgres_schema() {
     );
     tx.rollback().await.unwrap();
     db.close().await;
-    assert_eq!(ready(State(db)).await, Err(StatusCode::SERVICE_UNAVAILABLE));
+    assert_eq!(ready(&db, true).await, Err(StatusCode::SERVICE_UNAVAILABLE));
 }
 
-use context_server::bootstrap;
+use context_server::{bootstrap, issue_key, revoke_key, rotate_key};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -183,6 +187,64 @@ async fn request_timeout_returns_504() {
 }
 
 #[tokio::test]
+async fn origin_allowlist_and_write_classification() {
+    assert!(is_write_request(
+        &Method::POST,
+        "/api/v1/projects/p/tasks/start",
+        b"{}"
+    ));
+    assert!(!is_write_request(
+        &Method::GET,
+        "/api/v1/projects/p/context",
+        b""
+    ));
+    assert!(!is_write_request(
+        &Method::POST,
+        "/api/v1/projects/p/tasks/check-conflict",
+        b"{}"
+    ));
+    assert!(is_write_request(
+        &Method::POST,
+        "/mcp",
+        br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"start_task","arguments":{}}}"#
+    ));
+    assert!(!is_write_request(
+        &Method::POST,
+        "/mcp",
+        br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_context","arguments":{}}}"#
+    ));
+
+    let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
+    let mut origins = HashSet::new();
+    origins.insert("https://huginn.example.com".into());
+    let router = app_with_config(pool, None, origins);
+    let req_bad = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("origin", "https://evil.example.com")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(router.clone().oneshot(req_bad).await.unwrap().status(), 403);
+    let req_ok = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("origin", "https://huginn.example.com")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    // Allowed origin proceeds past origin check to auth (503 since secret is None)
+    assert_eq!(router.clone().oneshot(req_ok).await.unwrap().status(), 503);
+    // Duplicate Origin headers must be rejected with 403
+    let req_dup = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("origin", "https://huginn.example.com")
+        .header("origin", "https://huginn.example.com")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(router.oneshot(req_dup).await.unwrap().status(), 403);
+}
+
+#[tokio::test]
 #[ignore = "requires an isolated PostgreSQL database via DATABASE_URL"]
 async fn postgres_transport_lifecycle() {
     let db = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
@@ -231,7 +293,12 @@ async fn postgres_transport_lifecycle() {
     )
     .await
     .unwrap();
-    let app = app(db.clone(), Some(secret.clone()));
+    let app = app_with_limiter(
+        db.clone(),
+        Some(secret.clone()),
+        HashSet::new(),
+        RateLimiter::with_bursts(100.0, 100.0),
+    );
     let base = format!("/api/v1/projects/{slug}/tasks");
     let start = format!("{base}/start");
     let mut data = json!({"feature_key":"Auth Login","feature_title":"Log\nin\u{202e}","agent_client":"codex","scope":[{"type":"PATH","path":"./src//auth/"}]});
@@ -829,4 +896,137 @@ async fn postgres_stale_sweep_and_cleanup_tc013() {
     .unwrap();
     assert!(!old_exists);
     assert!(fresh_exists);
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database via DATABASE_URL"]
+async fn postgres_key_lifecycle_and_rate_limit() {
+    let db = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    MIGRATIONS.run(&db).await.unwrap();
+    let secret = Uuid::new_v4().to_string();
+    let slug = format!("sec-{secret}");
+    let ext = format!("dev-{secret}");
+    let k1 = bootstrap(&db, &secret, &slug, &ext, "Dev".into(), "MEMBER")
+        .await
+        .unwrap();
+    let k2 = issue_key(&db, &secret, &slug, &ext, "ci-key".into(), Some(30))
+        .await
+        .unwrap();
+    let k3 = rotate_key(&db, &secret, &slug, &ext, "rot-key".into(), Some(90))
+        .await
+        .unwrap();
+    let app = app(db.clone(), Some(secret.clone()));
+    let ctx_url = format!("/api/v1/projects/{slug}/context");
+
+    // Overlap window: k1, k2, k3 are all valid immediately after rotate, and k2 capped <= 24h
+    for k in [&k1, &k2, &k3] {
+        assert_eq!(
+            http(&app, "GET", &ctx_url, k, "unused", json!({})).await.0,
+            200
+        );
+    }
+    let k1_prefix = k1.split('_').nth(2).unwrap();
+    let k2_prefix = k2.split('_').nth(2).unwrap();
+    let capped: bool = sqlx::query_scalar(
+        "SELECT expires_at IS NOT NULL AND expires_at <= NOW() + INTERVAL '24 hours 1 minute'
+         FROM api_credentials c JOIN projects p ON p.id=c.project_id
+         WHERE p.slug=$1 AND c.key_prefix=$2",
+    )
+    .bind(&slug)
+    .bind(k2_prefix)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(capped);
+
+    // Revoke k1 by its 8-char prefix -> immediately 401, k3 still 200
+    revoke_key(&db, &slug, k1_prefix).await.unwrap();
+    assert_eq!(
+        http(&app, "GET", &ctx_url, &k1, "unused", json!({}))
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        http(&app, "GET", &ctx_url, &k3, "unused", json!({}))
+            .await
+            .0,
+        200
+    );
+
+    // Per-key write rate limit: burst 5 allowed, 6th returns 429 + Retry-After
+    let start_url = format!("/api/v1/projects/{slug}/tasks/start");
+    for i in 0..5 {
+        let (st, _) = http(
+            &app,
+            "POST",
+            &start_url,
+            &k3,
+            &format!("rl-req-{i}"),
+            json!({
+                "feature_key": format!("rl-feat-{i}"),
+                "feature_title": format!("RL {i}"),
+                "agent_client": "codex",
+                "scope": [{"type": "PATH", "path": format!("src/rl/{i}")}]
+            }),
+        )
+        .await;
+        assert_eq!(st, 201);
+    }
+    let req6 = Request::builder()
+        .method("POST")
+        .uri(&start_url)
+        .header("host", "localhost")
+        .header("authorization", format!("Bearer {k3}"))
+        .header("content-type", "application/json")
+        .header("idempotency-key", "rl-req-6")
+        .body(axum::body::Body::from(
+            json!({
+                "feature_key": "rl-feat-6",
+                "feature_title": "RL 6",
+                "agent_client": "codex",
+                "scope": [{"type": "PATH", "path": "src/rl/6"}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let res6 = app.clone().oneshot(req6).await.unwrap();
+    assert_eq!(res6.status(), 429);
+    assert!(res6.headers().contains_key("retry-after"));
+    // k2 (second key for same member) has an independent write bucket
+    let (st_k2, body_k2) = http(
+        &app,
+        "POST",
+        &start_url,
+        &k2,
+        "rl-k2-write-1",
+        json!({
+            "feature_key": "rl-feat-k2",
+            "feature_title": "RL K2",
+            "agent_client": "codex",
+            "scope": [{"type": "PATH", "path": "src/rl/k2"}]
+        }),
+    )
+    .await;
+    assert_eq!(st_k2, 429);
+    assert_eq!(body_k2["error"]["code"], "ACTIVE_TASK_LIMIT_EXCEEDED");
+
+    // Expired key returns 401
+    sqlx::query(
+        "UPDATE api_credentials c SET expires_at = NOW() - INTERVAL '1 minute'
+         FROM projects p WHERE c.project_id=p.id AND p.slug=$1 AND c.key_prefix=$2",
+    )
+    .bind(&slug)
+    .bind(k2_prefix)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        http(&app, "GET", &ctx_url, &k2, "unused", json!({}))
+            .await
+            .0,
+        401
+    );
 }
