@@ -13,3 +13,4 @@ uuid.workspace = true
 sqlx.workspace = true
 sha2 = "0.11"
 base64 = "0.22"
+tracing = "0.1"

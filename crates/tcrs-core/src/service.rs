@@ -299,34 +299,153 @@ async fn conflicts(
     requested: &[Scope],
     exclude: Option<Uuid>,
 ) -> Result<Vec<Value>> {
-    type Reservation = (String, String, String, String, String, String);
-    let rows = sqlx::query_as::<_, Reservation>(
-        "SELECT t.display_id,m.display_name,t.status,t.feature_key,s.scope_type,s.normalized_path
-         FROM tasks t JOIN members m ON m.id=t.member_id
-         JOIN task_scopes s ON s.project_id=t.project_id AND s.task_id=t.id
-         WHERE t.project_id=$1 AND t.id IS DISTINCT FROM $2
-         AND t.status IN ('IN_PROGRESS','PAUSED','STALE') AND s.is_active
-         ORDER BY t.display_id,s.normalized_path",
-    )
-    .bind(a.project)
-    .bind(exclude)
-    .fetch_all(db)
-    .await?;
     let mut hits = vec![];
-    for (id, name, status, key, kind, path) in rows {
-        if hits.last().is_some_and(|h: &Value| h["task_id"] == id) {
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(feat) = feature {
+        type FeatureRow = (String, String, String, String);
+        let rows = sqlx::query_as::<_, FeatureRow>(
+            "SELECT t.display_id,m.display_name,t.status,t.feature_key
+             FROM tasks t JOIN members m ON m.id=t.member_id
+             WHERE t.project_id=$1 AND t.id IS DISTINCT FROM $2
+             AND t.status IN ('IN_PROGRESS','PAUSED','STALE')
+             AND t.feature_key=$3
+             ORDER BY t.display_id",
+        )
+        .bind(a.project)
+        .bind(exclude)
+        .bind(feat)
+        .fetch_all(&mut *db)
+        .await?;
+        for (id, name, status, key) in rows {
+            if seen.insert((
+                id.clone(),
+                "",
+                "FEATURE_ALREADY_ACTIVE",
+                String::new(),
+                String::new(),
+            )) {
+                hits.push(json!({
+                    "task_id": id,
+                    "member_name": name,
+                    "status": status,
+                    "feature_key": key,
+                    "scope_type": Value::Null,
+                    "conflicting_scope": Value::Null,
+                    "requested_scope": Value::Null,
+                    "conflict_kind": "FEATURE_ALREADY_ACTIVE"
+                }));
+            }
+        }
+    }
+    type ScopeRow = (String, String, String, String, String);
+    for s in requested.iter().filter(|s| s.kind == "PATH") {
+        let rows = if s.path == "." {
+            sqlx::query_as::<_, ScopeRow>(
+                "SELECT t.display_id,m.display_name,t.status,t.feature_key,s.normalized_path
+                 FROM task_scopes s
+                 JOIN tasks t ON t.project_id=s.project_id AND t.id=s.task_id
+                 JOIN members m ON m.id=t.member_id
+                 WHERE s.project_id=$1 AND s.scope_type='PATH' AND s.is_active=TRUE
+                 AND t.id IS DISTINCT FROM $2
+                 AND t.status IN ('IN_PROGRESS','PAUSED','STALE')
+                 ORDER BY t.display_id,s.normalized_path",
+            )
+            .bind(a.project)
+            .bind(exclude)
+            .fetch_all(&mut *db)
+            .await?
+        } else {
+            let anc = ancestors(&s.path);
+            let low = format!("{}/", s.path);
+            let high = format!("{}0", s.path);
+            sqlx::query_as::<_, ScopeRow>(
+                "SELECT t.display_id,m.display_name,t.status,t.feature_key,s.normalized_path
+                 FROM task_scopes s
+                 JOIN tasks t ON t.project_id=s.project_id AND t.id=s.task_id
+                 JOIN members m ON m.id=t.member_id
+                 WHERE s.project_id=$1 AND s.scope_type='PATH' AND s.is_active=TRUE
+                 AND t.id IS DISTINCT FROM $2
+                 AND t.status IN ('IN_PROGRESS','PAUSED','STALE')
+                 AND (
+                     s.normalized_path COLLATE \"C\" = ANY($3::text[])
+                     OR (s.normalized_path COLLATE \"C\" >= $4 COLLATE \"C\"
+                         AND s.normalized_path COLLATE \"C\" < $5 COLLATE \"C\")
+                 )
+                 ORDER BY t.display_id,s.normalized_path",
+            )
+            .bind(a.project)
+            .bind(exclude)
+            .bind(&anc)
+            .bind(&low)
+            .bind(&high)
+            .fetch_all(&mut *db)
+            .await?
+        };
+        for (id, name, status, key, existing) in rows {
+            if let Some(why) = overlap("PATH", &existing, &s.path)
+                && seen.insert((id.clone(), "PATH", why, existing.clone(), s.path.clone()))
+            {
+                hits.push(json!({
+                    "task_id": id,
+                    "member_name": name,
+                    "status": status,
+                    "feature_key": key,
+                    "scope_type": "PATH",
+                    "conflicting_scope": existing,
+                    "requested_scope": s.path,
+                    "conflict_kind": why
+                }));
+            }
+        }
+    }
+    for kind in ["MODULE", "API"] {
+        let paths: Vec<String> = requested
+            .iter()
+            .filter(|s| s.kind == kind)
+            .map(|s| s.path.clone())
+            .collect();
+        if paths.is_empty() {
             continue;
         }
-        let hit = if feature == Some(&key) {
-            Some(("FEATURE_ALREADY_ACTIVE", None))
-        } else {
-            requested
-                .iter()
-                .filter(|s| s.kind == kind)
-                .find_map(|s| overlap(&kind, &path, &s.path).map(|why| (why, Some(&s.path))))
-        };
-        if let Some((why, req)) = hit {
-            hits.push(json!({"task_id":id,"member_name":name,"status":status,"feature_key":key,"conflicting_scope":path,"requested_scope":req,"conflict_kind":why}));
+        let rows = sqlx::query_as::<_, ScopeRow>(
+            "SELECT t.display_id,m.display_name,t.status,t.feature_key,s.normalized_path
+             FROM task_scopes s
+             JOIN tasks t ON t.project_id=s.project_id AND t.id=s.task_id
+             JOIN members m ON m.id=t.member_id
+             WHERE s.project_id=$1
+             AND s.scope_type IN ('MODULE','API')
+             AND s.scope_type=$3
+             AND s.is_active=TRUE
+             AND s.normalized_path COLLATE \"C\" = ANY($4::text[])
+             AND t.id IS DISTINCT FROM $2
+             AND t.status IN ('IN_PROGRESS','PAUSED','STALE')
+             ORDER BY t.display_id,s.normalized_path",
+        )
+        .bind(a.project)
+        .bind(exclude)
+        .bind(kind)
+        .bind(&paths)
+        .fetch_all(&mut *db)
+        .await?;
+        for (id, name, status, key, existing) in rows {
+            if seen.insert((
+                id.clone(),
+                kind,
+                "EXACT_MATCH",
+                existing.clone(),
+                existing.clone(),
+            )) {
+                hits.push(json!({
+                    "task_id": id,
+                    "member_name": name,
+                    "status": status,
+                    "feature_key": key,
+                    "scope_type": kind,
+                    "conflicting_scope": existing,
+                    "requested_scope": existing,
+                    "conflict_kind": "EXACT_MATCH"
+                }));
+            }
         }
     }
     Ok(hits)
@@ -504,18 +623,19 @@ async fn change(
         _ => unreachable!(),
     }
     let terminal = matches!(to, "CANCELLED" | "COMPLETED");
+    let completed = to == "COMPLETED";
     sqlx::query(
         "UPDATE tasks SET
          status=$3,version=version+1,git_branch=coalesce($4,git_branch),
          updated_at=statement_timestamp(),last_heartbeat_at=statement_timestamp(),
          completed_at=CASE
-         WHEN $5 THEN statement_timestamp() END WHERE project_id=$1 AND id=$2",
+         WHEN $5 THEN statement_timestamp() ELSE completed_at END WHERE project_id=$1 AND id=$2",
     )
     .bind(a.project)
     .bind(id)
     .bind(to)
     .bind(branch)
-    .bind(terminal)
+    .bind(completed)
     .execute(&mut *db)
     .await?;
     if terminal {

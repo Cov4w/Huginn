@@ -165,6 +165,24 @@ async fn transports_reject_cross_project_before_database_access() {
 }
 
 #[tokio::test]
+async fn request_timeout_returns_504() {
+    let slow = Router::new()
+        .route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                "ok"
+            }),
+        )
+        .layer(middleware::from_fn(|req, next| {
+            request_timeout(Duration::from_millis(20), req, next)
+        }));
+    let (status, body) = http(&slow, "GET", "/slow", "unused", "unused", json!({})).await;
+    assert_eq!(status, 504);
+    assert_eq!(body["error"]["code"], "REQUEST_TIMEOUT");
+}
+
+#[tokio::test]
 #[ignore = "requires an isolated PostgreSQL database via DATABASE_URL"]
 async fn postgres_transport_lifecycle() {
     let db = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
@@ -305,19 +323,17 @@ async fn postgres_transport_lifecycle() {
     let page = tool(&app, &reader, "list_tasks", json!({"limit":1})).await;
     assert_eq!(page["tasks"][0]["status"], "PAUSED", "{page}");
     let cancel = json!({"server_epoch":epoch,"expected_version":1,"termination_reason":"FAILED","cancel_reason":"testing"});
-    assert_eq!(
-        http(
-            &app,
-            "POST",
-            &format!("{base}/TASK-0002/cancel"),
-            &peer,
-            "request-5",
-            cancel
-        )
-        .await
-        .1["status"],
-        "CANCELLED"
-    );
+    let cancelled = http(
+        &app,
+        "POST",
+        &format!("{base}/TASK-0002/cancel"),
+        &peer,
+        "request-5",
+        cancel,
+    )
+    .await;
+    assert_eq!(cancelled.1["status"], "CANCELLED");
+    assert!(cancelled.1["completed_at"].is_null());
     let next = tool(
         &app,
         &reader,
@@ -337,6 +353,7 @@ async fn postgres_transport_lifecycle() {
     )
     .await;
     assert_eq!(receipt.1["verification_level"], "TEST_VERIFIED");
+    assert!(receipt.1["completed_at"].is_string());
     assert_eq!(
         receipt,
         http(
@@ -390,4 +407,84 @@ async fn postgres_transport_lifecycle() {
         true
     );
     assert_eq!(tool(&app,&key,"update_task",json!({"task_id":"TASK-0003","idempotency_key":"request-8","server_epoch":epoch,"expected_version":1})).await["error"]["code"],"PROJECT_RECONCILING");
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database via DATABASE_URL"]
+async fn postgres_concurrent_start_task_tc010() {
+    let db = PgPoolOptions::new()
+        .max_connections(20)
+        .connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    MIGRATIONS.run(&db).await.unwrap();
+    let secret = Uuid::new_v4().to_string();
+    let slug = format!("race-{secret}");
+    let mut keys = Vec::with_capacity(20);
+    for i in 0..20 {
+        let key = bootstrap(
+            &db,
+            &secret,
+            &slug,
+            &format!("race-user-{i}-{secret}"),
+            format!("User{i}"),
+            "MEMBER",
+        )
+        .await
+        .unwrap();
+        keys.push(key);
+    }
+    let app = app(db.clone(), Some(secret));
+    let start_url = format!("/api/v1/projects/{slug}/tasks/start");
+    let mut set = tokio::task::JoinSet::new();
+    for (i, key) in keys.into_iter().enumerate() {
+        let app = app.clone();
+        let url = start_url.clone();
+        set.spawn(async move {
+            let scope_path = match i % 3 {
+                0 => "backend/auth",
+                1 => "backend/auth/service.rs",
+                _ => "backend",
+            };
+            let payload = json!({
+                "feature_key": format!("race-feat-{i}"),
+                "feature_title": format!("Race Task {i}"),
+                "agent_client": "codex",
+                "scope": [{"type": "PATH", "path": scope_path}]
+            });
+            http(
+                &app,
+                "POST",
+                &url,
+                &key,
+                &format!("race-idem-{i:02}"),
+                payload,
+            )
+            .await
+        });
+    }
+    let mut created = 0usize;
+    let mut conflicted = 0usize;
+    while let Some(res) = set.join_next().await {
+        let (status, body) = res.unwrap();
+        match status {
+            201 => created += 1,
+            409 => {
+                assert_eq!(body["error"]["code"], "SCOPE_OVERLAP", "{body}");
+                conflicted += 1;
+            }
+            other => panic!("unexpected status {other}: {body}"),
+        }
+    }
+    assert_eq!(created, 1);
+    assert_eq!(conflicted, 19);
+    let db_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tasks WHERE project_id=(SELECT id FROM projects WHERE slug=$1)
+         AND status IN ('IN_PROGRESS','PAUSED','STALE')",
+    )
+    .bind(&slug)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(db_count, 1);
 }
