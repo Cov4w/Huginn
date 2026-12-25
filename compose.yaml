@@ -22,6 +22,7 @@ services:
     build: .
     environment:
       DATABASE_URL: postgres://huginn:${POSTGRES_PASSWORD}@postgres/huginn
+      SERVER_PEPPER: ${SERVER_PEPPER:-}
       HUGINN_BIND: 0.0.0.0:18765
     ports:
       - "127.0.0.1:18765:18765"

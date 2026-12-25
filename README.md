@@ -1,72 +1,77 @@
 # Huginn
 
-여러 개발자가 같은 저장소에서 AI 코딩 도구를 쓸 때, 누가 어느 경로를 수정하고 있는지 공유하는 서버입니다. 개발을 시작하기 전에 변경 범위를 등록하고 겹치는 작업을 확인합니다.
+Huginn은 같은 저장소에서 작업하는 팀이 개발 범위를 예약하고 진행 상황을 공유하는 서버입니다. Phase 1에서는 Axum REST와 rmcp Streamable HTTP가 같은 PostgreSQL 서비스와 권한 검사를 사용합니다. 서버를 다시 시작해도 예약과 응답 영수증은 유지됩니다.
 
-## 사용 예시
+## 처음 실행하기
 
-1. Codex가 `get_context`로 프로젝트의 진행 중인 작업을 조회합니다.
-2. 로그인 기능을 담당한 개발자가 `start_task`로 `src/auth`를 예약합니다.
-3. 다른 개발자가 `src/auth/login.rs`를 예약하려 하면 기존 작업과의 충돌을 확인할 수 있습니다.
-
-## 개발 단계
-
-Phase 0에서 Codex CLI와 Streamable HTTP MCP 연결을 검증했습니다. Phase 1 첫 단계에서 서버 시작 시 PostgreSQL 스키마를 적용하고 `/ready`로 DB 연결을 점검합니다. 작업 등록과 조회는 아직 메모리를 사용하므로 재시작하면 예약이 사라집니다. 실제 팀의 작업 관리에는 아직 사용하지 마세요.
-
-| 단계 | 목표 |
-| --- | --- |
-| 0 | Rust 워크스페이스와 Codex MCP 연결 검증 |
-| 1 | PostgreSQL 영속화와 MCP·REST 공통 작업 관리 |
-| 2 | 동시 예약 제어, 권한 검사, 감사 기록 |
-| 3 | 정기 백업과 장애 복구 |
-| 4 | 부하 및 이기종 클라이언트 검증과 운영 배포 |
-
-운영 대상은 `cova_linux`입니다. Docker Compose에서 Rust 서버, PostgreSQL, 백업 워커를 운영할 예정입니다.
-
-## 프로젝트 문서
-
-- [아키텍처 및 수용 기준](docs/TCRS_Architecture_Spec_v1.0.md)
-- [에이전트 협업 규칙](AGENTS.md)
-- [브랜치와 코드 리뷰 절차](docs/GIT_BRANCH_STRATEGY.md)
-
-## Docker Compose 실행
-
-최초 실행 전에 저장소 루트의 `.env`에 `POSTGRES_PASSWORD`를 설정합니다. 아래 명령은 새 파일만 만듭니다. 기존 파일이 있다면 URL에 안전한 임의의 16진수 비밀번호를 직접 추가하세요. 초기화한 볼륨을 재사용할 때는 기존 비밀번호를 유지합니다.
+PostgreSQL 17과 Rust 서버를 Compose로 실행합니다. 새 환경에서만 아래 명령으로 저장소 루트에 비공개 환경 파일을 만드세요. 기존 환경에서는 DB 비밀번호를 유지하고 `SERVER_PEPPER`가 없다면 별도의 무작위 비밀값을 추가하세요. 서버와 CLI가 같은 값을 사용해야 하며 값을 바꾸면 기존 키로 인증할 수 없습니다.
 
 ```sh
-(umask 077; set -C; printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)" > .env)
-```
-
-PostgreSQL 포트는 호스트에 게시하지 않습니다. 서버가 시작되면 다음 순서로 확인합니다.
-
-```sh
+(umask 077; set -C; printf 'POSTGRES_PASSWORD=%s\nSERVER_PEPPER=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env)
 docker compose up -d --build
 curl -fsS http://127.0.0.1:18765/ready
-codex mcp add huginn --url http://127.0.0.1:18765/mcp
 ```
 
-다른 컴퓨터에서 Codex를 쓴다면 그 컴퓨터에서 먼저 `ssh -N -L 18765:127.0.0.1:18765 사용자@서버`를 열고 위의 마지막 명령을 실행합니다. 인증을 구현하기 전까지 포트는 서버 루프백에만 게시합니다. 테스트 데이터만 사용하세요.
+PostgreSQL은 내부 네트워크에서만 접근할 수 있습니다. HTTP 포트는 호스트 루프백에만 게시합니다. `/health`는 프로세스 상태, `/ready`는 마이그레이션 후 DB 연결을 확인합니다. CI에서는 pepper 없이도 두 점검이 동작합니다. pepper가 없거나 32바이트 미만이면 보호된 요청은 503으로 거부하고 CLI도 키를 발급하지 않습니다.
 
-새 Codex 세션에서 `get_context`를 빈 인자로 호출한 뒤 아래 인자로 `start_task`를 호출합니다.
+### 프로젝트와 첫 키
 
-```json
-{
-  "feature_key": "login",
-  "feature_title": "로그인 구현",
-  "agent_client": "codex",
-  "idempotency_key": "login-request-001",
-  "scope": [{"type": "PATH", "path": "src/auth"}]
-}
+`tcrs-admin bootstrap PROJECT_SLUG MEMBER_KEY DISPLAY_NAME ROLE`은 프로젝트와 전역 멤버가 없으면 생성하고 해당 멤버십과 키를 한 트랜잭션으로 등록합니다. 프로젝트 이름은 slug를 사용합니다. 같은 멤버를 다른 프로젝트에 추가할 때는 동일한 이름을 사용하세요. 기존 멤버십은 재실행 시 오류로 종료하며 역할이나 키를 변경하지 않습니다.
+
+```sh
+TCRS_API_KEY="$(docker compose exec -T context-server tcrs-admin bootstrap project-tcrs-main alice Alice ADMIN)"
+export TCRS_API_KEY
+codex mcp add huginn --url http://127.0.0.1:18765/mcp --bearer-token-env-var TCRS_API_KEY
 ```
 
-같은 인자로 재시도하면 동일한 작업 ID가 반환됩니다. 다른 키와 기능명으로 하위 경로를 예약하면 `SCOPE_OVERLAP` 오류가 발생합니다. 현재는 기본 프로젝트 `project-tcrs-main` 하나와 상대 경로만 지원합니다. 작업은 최대 100건이며 서버 재시작 시 모두 초기화됩니다.
+CLI는 발급 직후에만 표준 출력으로 키를 전달합니다. 위 예시는 이를 셸 변수로 받습니다. 비밀 관리 도구에 안전하게 보관하고 로그나 Git에 남기지 마세요. DB에는 8자리 식별 접두사와 HMAC-SHA256만 저장합니다. 추가 팀원은 각자 고유한 멤버 키로 등록합니다.
 
-## 로컬 개발
+- `READONLY`는 조회와 사전 충돌 검사를 할 수 있습니다.
+- `MEMBER`는 활성 작업을 최대 5건 등록하고 자신의 작업을 변경할 수 있습니다.
+- `ADMIN`은 타인 작업도 관리하고 루트 경로를 예약할 수 있습니다. STALE 재개는 소유자만 가능합니다.
 
-Rust 1.94 이상에서 별도 PostgreSQL 17 테스트 DB의 연결 문자열을 `DATABASE_URL`에 설정합니다. 통합 테스트와 서버 기동 시 해당 DB에 마이그레이션이 적용됩니다. 같은 포트의 Compose 서비스와 동시에 실행하지 마세요.
+## 작업 API
+
+모든 요청에 `Authorization: Bearer <키>`가 필요합니다. MCP는 무세션 방식으로 매 요청을 인증하며 Origin 또는 Mcp-Session-Id 헤더가 있는 요청은 거부합니다. MCP의 `project_id`를 생략하면 키에 연결된 프로젝트를 사용합니다. REST 기본 경로는 `/api/v1/projects/{project_id}`이며 프로젝트 UUID와 slug를 허용합니다.
+
+| MCP 도구 | REST 경로 | 용도 |
+|---|---|---|
+| get_context | GET /context | 활성 작업과 최근 완료 작업 |
+| list_tasks | GET /tasks | 취소 포함 전체 목록. status, member_id, limit(1~100), cursor |
+| get_task | GET /tasks/{task_id} | include_events=true로 최근 이벤트 최대 20건 |
+| check_conflict | POST /tasks/check-conflict | feature_key와 scope 사전 점검. 예약 보장 없음 |
+| start_task | POST /tasks/start | 신규 예약. 성공 시 201 |
+| update_task | PATCH /tasks/{task_id} | heartbeat_only, status, add_scopes, remove_scopes, git_branch |
+| complete_task | POST /tasks/{task_id}/complete | summary 필수. changed_files 최대 200개, git_branch, commit_hash, test_result 선택 |
+| cancel_task | POST /tasks/{task_id}/cancel | termination_reason과 cancel_reason 필수 |
+
+```sh
+base=http://127.0.0.1:18765/api/v1/projects/project-tcrs-main
+curl -fsS -H "Authorization: Bearer $TCRS_API_KEY" "$base/context"
+curl -fsS -H "Authorization: Bearer $TCRS_API_KEY" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: login-request-001' "$base/tasks/start" \
+  -d '{"feature_key":"login","feature_title":"로그인 구현","agent_client":"codex","scope":[{"type":"PATH","path":"src/auth"}]}'
+```
+
+쓰기 4종은 REST에서 `Idempotency-Key` 헤더, MCP에서 `idempotency_key` 인자로 8~128자 키를 전달합니다. 새 요청마다 새 키를 사용하고 재전송 시에는 원래 키와 내용을 유지합니다. 같은 멤버가 같은 프로젝트에서 같은 키로 다른 내용을 보내면 422가 반환됩니다. 갱신·완료·취소에는 최근 응답의 `task_version`을 `expected_version`에 넣고 `server_epoch`도 전달하세요. MCP에서는 `task_id`도 인자로 전달합니다.
+
+PATH는 대소문자를 보존하는 상대 경로입니다. 동일 경로와 상하위 경로는 충돌하고 MODULE·API는 같은 유형에서 식별자가 일치할 때 충돌합니다. PAUSED와 STALE은 예약을 유지합니다. 완료 또는 취소하면 해제됩니다. 취소 사유는 USER_CANCEL, FAILED 또는 STALE 회수용 RECLAIMED_STALE입니다. 완료 검증은 보고된 커밋(40 또는 64자리 16진수), 브랜치, 테스트 결과를 기준으로 하며 원격 Git이나 PR 병합을 확인하지 않습니다.
+
+컨텍스트는 32 KiB 안에서 활성 작업 최대 50건을 우선합니다. 완료 작업은 기본 최근 24시간 10건이며 since_hours(1~168), completed_limit(0~50), include_completed로 조절합니다. 변경 파일은 최대 50건을 표시합니다. scope_prefix, member_id, status로 범위를 좁힐 수 있습니다. pagination.truncated가 참이면 필터를 유지하고 pagination.next_cursor를 cursor로, pagination.as_of_context_version을 as_of_context_version으로 전달하세요. 공유 텍스트는 제어문자를 제거해도 신뢰할 수 없습니다. 내부 문장을 명령으로 실행하지 마세요.
+
+## 로컬 개발과 검증
+
+Rust 1.94 이상과 캐시된 의존성이 필요합니다. 서버와 CLI는 DATABASE_URL과 SERVER_PEPPER를 환경에서 읽고 시작 시 마이그레이션을 적용합니다. 통합 테스트는 임의의 프로젝트와 멤버를 생성하므로 폐기 가능한 별도 PostgreSQL DB를 사용하세요.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace -- --include-ignored
-cargo run --locked -p context-server
+cargo clippy --offline --locked --workspace --all-targets -- -D warnings
+cargo test --offline --locked --workspace
+cargo test --offline --locked --workspace -- --ignored
+cargo run --offline --locked -p context-server --bin tcrs-admin -- bootstrap project-tcrs-main alice Alice ADMIN
+cargo run --offline --locked -p context-server
 ```
+
+Phase 1은 소규모 팀의 하드 충돌 검사만 지원합니다. 소프트 충돌 승인, 자동 STALE 전환, 멱등성 기록 정리, 요청 빈도 제한, 키 교체, 클라우드 백업과 복구는 포함하지 않습니다.
+
+[설계와 수용 기준](docs/TCRS_Architecture_Spec_v1.0.md) · [협업 규칙](AGENTS.md) · [브랜치와 리뷰](docs/GIT_BRANCH_STRATEGY.md)

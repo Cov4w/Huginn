@@ -8,5 +8,8 @@ rust-version.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
-chrono = "0.4"
-uuid = {version = "1", features = ["v4"]}
+chrono = { version = "0.4", features = ["serde"] }
+uuid.workspace = true
+sqlx.workspace = true
+sha2 = "0.11"
+base64 = "0.22"
