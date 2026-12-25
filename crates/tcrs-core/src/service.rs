@@ -8,6 +8,7 @@ pub(super) struct Project {
     pub context_version: i64,
     pub recovery_state: String,
     pub next_task_seq: i64,
+    pub soft_conflict_patterns: Value,
 }
 
 fn optional(s: &mut Option<String>, max: usize) -> Result<()> {
@@ -41,6 +42,8 @@ impl Command {
                 clean(&mut x.agent_client, 64)?;
                 optional(&mut x.agent_model, 64)?;
                 optional(&mut x.git_branch, 128)?;
+                optional(&mut x.override_reason, 200)?;
+                require(x.acknowledge_soft_conflict != Some(true) || x.override_reason.is_some())?;
                 (&mut x.project_id, Some(&x.idempotency_key))
             }
             Self::Update(x) => {
@@ -53,9 +56,13 @@ impl Command {
                         || (x.status.is_none()
                             && x.git_branch.is_none()
                             && x.add_scopes.is_none()
-                            && x.remove_scopes.is_none()),
+                            && x.remove_scopes.is_none()
+                            && x.acknowledge_soft_conflict.is_none()
+                            && x.override_reason.is_none()),
                 )?;
                 optional(&mut x.git_branch, 128)?;
+                optional(&mut x.override_reason, 200)?;
+                require(x.acknowledge_soft_conflict != Some(true) || x.override_reason.is_some())?;
                 if let Some(v) = &mut x.add_scopes {
                     scopes(v, admin)?
                 }
@@ -110,12 +117,12 @@ pub async fn execute(db: &PgPool, a: &Actor, mut cmd: Command) -> Result<(u16, V
     let key = cmd.normalize(a)?;
     let mut tx = db.begin().await?;
     let query = if key.is_some() {
-        "SELECT server_epoch,context_version,recovery_state,next_task_seq FROM projects WHERE id=$1 FOR NO KEY UPDATE"
+        "SELECT server_epoch,context_version,recovery_state,next_task_seq,soft_conflict_patterns FROM projects WHERE id=$1 FOR NO KEY UPDATE"
     } else {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await?;
-        "SELECT server_epoch,context_version,recovery_state,next_task_seq FROM projects WHERE id=$1"
+        "SELECT server_epoch,context_version,recovery_state,next_task_seq,soft_conflict_patterns FROM projects WHERE id=$1"
     };
     let mut p: Project = sqlx::query_as(query)
         .bind(a.project)
@@ -151,9 +158,19 @@ pub async fn execute(db: &PgPool, a: &Actor, mut cmd: Command) -> Result<(u16, V
             }
             return Ok((code as u16, saved));
         }
-        let (id, event) = match &cmd {
+        let patterns = soft_patterns(&p.soft_conflict_patterns);
+        let (id, event, overridden, override_reason) = match &cmd {
             Command::Start(x) => {
-                reject_conflicts(&mut tx, a, Some(&x.feature_key), &x.scope, None).await?;
+                let overridden = reject_conflicts(
+                    &mut tx,
+                    a,
+                    &patterns,
+                    Some(&x.feature_key),
+                    &x.scope,
+                    None,
+                    x.acknowledge_soft_conflict == Some(true),
+                )
+                .await?;
                 let count: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM tasks WHERE project_id=$1 AND member_id=$2 AND status IN
                      ('IN_PROGRESS','PAUSED','STALE')",
@@ -187,9 +204,9 @@ pub async fn execute(db: &PgPool, a: &Actor, mut cmd: Command) -> Result<(u16, V
                 add(&mut tx, a, id, &x.scope).await?;
                 status = 201;
                 p.next_task_seq += 1;
-                (id, "TASK_STARTED")
+                (id, "TASK_STARTED", overridden, x.override_reason.as_deref())
             }
-            _ => change(&mut tx, a, &p, &cmd).await?,
+            _ => change(&mut tx, a, &p, &patterns, &cmd).await?,
         };
         p.context_version += 1;
         sqlx::query(
@@ -217,8 +234,26 @@ pub async fn execute(db: &PgPool, a: &Actor, mut cmd: Command) -> Result<(u16, V
         .bind(p.context_version)
         .fetch_one(&mut *tx)
         .await?;
+        if !overridden.is_empty() {
+            sqlx::query(
+                "INSERT INTO
+                 task_events(project_id,task_id,actor_member_id,event_type,context_version,
+                             payload,created_at)
+                 VALUES ($1,$2,$3,'SOFT_CONFLICT_OVERRIDDEN',$4,$5,statement_timestamp())",
+            )
+            .bind(a.project)
+            .bind(id)
+            .bind(a.member)
+            .bind(p.context_version)
+            .bind(json!({
+                "override_reason": override_reason,
+                "overridden_conflicts": &overridden
+            }))
+            .execute(&mut *tx)
+            .await?;
+        }
         body["context_version"] = json!(p.context_version);
-        body["warnings"] = json!([]);
+        body["warnings"] = Value::Array(overridden);
         for k in [
             "task_id",
             "task_version",
@@ -248,7 +283,9 @@ pub async fn execute(db: &PgPool, a: &Actor, mut cmd: Command) -> Result<(u16, V
     } else {
         match cmd {
             Command::Check(x) => {
-                let hits = conflicts(&mut tx, a, Some(&x.feature_key), &x.scope, None).await?;
+                let patterns = soft_patterns(&p.soft_conflict_patterns);
+                let hits =
+                    conflicts(&mut tx, a, &patterns, Some(&x.feature_key), &x.scope, None).await?;
                 body["advisory_only"] = json!(true);
                 body["has_conflict"] = json!(!hits.is_empty());
                 body["conflicts"] = Value::Array(hits);
@@ -295,6 +332,7 @@ pub async fn execute(db: &PgPool, a: &Actor, mut cmd: Command) -> Result<(u16, V
 async fn conflicts(
     db: &mut PgConnection,
     a: &Actor,
+    patterns: &[String],
     feature: Option<&str>,
     requested: &[Scope],
     exclude: Option<Uuid>,
@@ -332,7 +370,8 @@ async fn conflicts(
                     "scope_type": Value::Null,
                     "conflicting_scope": Value::Null,
                     "requested_scope": Value::Null,
-                    "conflict_kind": "FEATURE_ALREADY_ACTIVE"
+                    "conflict_kind": "FEATURE_ALREADY_ACTIVE",
+                    "severity": "HARD"
                 }));
             }
         }
@@ -385,6 +424,12 @@ async fn conflicts(
             if let Some(why) = overlap("PATH", &existing, &s.path)
                 && seen.insert((id.clone(), "PATH", why, existing.clone(), s.path.clone()))
             {
+                let severity =
+                    if is_soft_path(&existing, patterns) && is_soft_path(&s.path, patterns) {
+                        "SOFT"
+                    } else {
+                        "HARD"
+                    };
                 hits.push(json!({
                     "task_id": id,
                     "member_name": name,
@@ -393,7 +438,8 @@ async fn conflicts(
                     "scope_type": "PATH",
                     "conflicting_scope": existing,
                     "requested_scope": s.path,
-                    "conflict_kind": why
+                    "conflict_kind": why,
+                    "severity": severity
                 }));
             }
         }
@@ -443,7 +489,8 @@ async fn conflicts(
                     "scope_type": kind,
                     "conflicting_scope": existing,
                     "requested_scope": existing,
-                    "conflict_kind": "EXACT_MATCH"
+                    "conflict_kind": "EXACT_MATCH",
+                    "severity": "HARD"
                 }));
             }
         }
@@ -453,27 +500,35 @@ async fn conflicts(
 async fn reject_conflicts(
     db: &mut PgConnection,
     a: &Actor,
+    patterns: &[String],
     feature: Option<&str>,
     requested: &[Scope],
     exclude: Option<Uuid>,
-) -> Result<()> {
-    let hits = conflicts(db, a, feature, requested, exclude).await?;
-    if !hits.is_empty() {
-        let mut e = error(
-            409,
-            if hits
-                .iter()
-                .any(|x| x["conflict_kind"] == "FEATURE_ALREADY_ACTIVE")
-            {
-                "FEATURE_ALREADY_ACTIVE"
-            } else {
-                "SCOPE_OVERLAP"
-            },
-        );
-        e.details = json!({"conflicting_tasks":hits});
+    acknowledge_soft: bool,
+) -> Result<Vec<Value>> {
+    let hits = conflicts(db, a, patterns, feature, requested, exclude).await?;
+    if hits.is_empty() {
+        return Ok(vec![]);
+    }
+    if hits
+        .iter()
+        .any(|x| x["conflict_kind"] == "FEATURE_ALREADY_ACTIVE")
+    {
+        let mut e = error(409, "FEATURE_ALREADY_ACTIVE");
+        e.details = json!({"conflicting_tasks": hits});
         return Err(e);
     }
-    Ok(())
+    if hits.iter().any(|x| x["severity"] != "SOFT") {
+        let mut e = error(409, "SCOPE_OVERLAP");
+        e.details = json!({"conflicting_tasks": hits});
+        return Err(e);
+    }
+    if !acknowledge_soft {
+        let mut e = error(409, "SOFT_CONFLICT_REQUIRES_CONFIRMATION");
+        e.details = json!({"conflicting_tasks": hits});
+        return Err(e);
+    }
+    Ok(hits)
 }
 async fn add(db: &mut PgConnection, a: &Actor, id: Uuid, v: &[Scope]) -> Result<()> {
     for s in v {
@@ -492,12 +547,13 @@ async fn add(db: &mut PgConnection, a: &Actor, id: Uuid, v: &[Scope]) -> Result<
     }
     Ok(())
 }
-async fn change(
+async fn change<'a>(
     db: &mut PgConnection,
     a: &Actor,
     p: &Project,
-    cmd: &Command,
-) -> Result<(Uuid, &'static str)> {
+    patterns: &[String],
+    cmd: &'a Command,
+) -> Result<(Uuid, &'static str, Vec<Value>, Option<&'a str>)> {
     let (display, version, epoch, target, branch, event) = match cmd {
         Command::Update(x) => (
             &x.task_id,
@@ -553,6 +609,8 @@ async fn change(
         owner,
         matches!(cmd,Command::Cancel(x) if x.termination_reason=="RECLAIMED_STALE"),
     )?;
+    let mut overridden = vec![];
+    let mut override_reason = None;
     match cmd {
         Command::Update(x) => {
             if let Some(v) = &x.remove_scopes {
@@ -571,7 +629,17 @@ async fn change(
                 }
             }
             if let Some(v) = &x.add_scopes {
-                reject_conflicts(db, a, None, v, Some(id)).await?;
+                overridden = reject_conflicts(
+                    db,
+                    a,
+                    patterns,
+                    None,
+                    v,
+                    Some(id),
+                    x.acknowledge_soft_conflict == Some(true),
+                )
+                .await?;
+                override_reason = x.override_reason.as_deref();
                 add(db, a, id, v).await?;
             }
             let n: i64 = sqlx::query_scalar(
@@ -645,5 +713,106 @@ async fn change(
             .execute(db)
             .await?;
     }
-    Ok((id, event))
+    Ok((id, event, overridden, override_reason))
+}
+
+pub async fn sweep_stale_tasks(db: &PgPool) -> Result<u64> {
+    let project_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT t.project_id
+         FROM tasks t
+         JOIN projects p ON p.id = t.project_id
+         WHERE p.recovery_state = 'NORMAL'
+           AND (
+             (t.status = 'IN_PROGRESS'
+              AND t.last_heartbeat_at <= NOW() - make_interval(hours => p.stale_threshold_hours))
+             OR (t.status = 'PAUSED'
+                 AND t.last_heartbeat_at <= NOW() - make_interval(hours => LEAST(p.stale_threshold_hours * 3, 720)))
+           )
+         ORDER BY t.project_id",
+    )
+    .fetch_all(db)
+    .await?;
+
+    let mut total = 0u64;
+    for project_id in project_ids {
+        let mut tx = db.begin().await?;
+        sqlx::query("SET LOCAL TIME ZONE 'UTC'")
+            .execute(&mut *tx)
+            .await?;
+        let Some((mut ctx_ver, state, threshold)): Option<(i64, String, i32)> = sqlx::query_as(
+            "SELECT context_version, recovery_state, stale_threshold_hours
+             FROM projects WHERE id=$1 FOR NO KEY UPDATE",
+        )
+        .bind(project_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            continue;
+        };
+        if state != "NORMAL" {
+            continue;
+        }
+        let paused_threshold = (threshold.saturating_mul(3)).min(720);
+        let task_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM tasks
+             WHERE project_id=$1
+               AND (
+                 (status='IN_PROGRESS' AND last_heartbeat_at <= statement_timestamp() - make_interval(hours => $2))
+                 OR (status='PAUSED' AND last_heartbeat_at <= statement_timestamp() - make_interval(hours => $3))
+               )
+             ORDER BY id
+             FOR UPDATE",
+        )
+        .bind(project_id)
+        .bind(threshold)
+        .bind(paused_threshold)
+        .fetch_all(&mut *tx)
+        .await?;
+        if task_ids.is_empty() {
+            continue;
+        }
+        for task_id in &task_ids {
+            ctx_ver += 1;
+            sqlx::query(
+                "UPDATE tasks
+                 SET status='STALE', version=version+1, updated_at=statement_timestamp()
+                 WHERE project_id=$1 AND id=$2",
+            )
+            .bind(project_id)
+            .bind(task_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO task_events(project_id,task_id,actor_member_id,event_type,context_version,payload,created_at)
+                 SELECT project_id,id,NULL,'TASK_STALE',$3,jsonb_build_object('task',task),statement_timestamp()
+                 FROM task_snapshot WHERE project_id=$1 AND id=$2",
+            )
+            .bind(project_id)
+            .bind(task_id)
+            .bind(ctx_ver)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "UPDATE projects SET context_version=$2, updated_at=statement_timestamp() WHERE id=$1",
+        )
+        .bind(project_id)
+        .bind(ctx_ver)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        total += task_ids.len() as u64;
+    }
+    Ok(total)
+}
+
+pub async fn cleanup_idempotency_keys(db: &PgPool, ttl_hours: i32) -> Result<u64> {
+    let ttl = ttl_hours.clamp(24, 168);
+    let res = sqlx::query(
+        "DELETE FROM idempotency_keys WHERE created_at < NOW() - make_interval(hours => $1)",
+    )
+    .bind(ttl)
+    .execute(db)
+    .await?;
+    Ok(res.rows_affected())
 }

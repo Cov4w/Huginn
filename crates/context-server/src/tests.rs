@@ -488,3 +488,345 @@ async fn postgres_concurrent_start_task_tc010() {
     .unwrap();
     assert_eq!(db_count, 1);
 }
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database via DATABASE_URL"]
+async fn postgres_soft_and_hard_conflicts_tc011() {
+    let db = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    MIGRATIONS.run(&db).await.unwrap();
+    let secret = Uuid::new_v4().to_string();
+    let slug = format!("soft-{secret}");
+    let key_a = bootstrap(
+        &db,
+        &secret,
+        &slug,
+        &format!("a-{secret}"),
+        "A".into(),
+        "MEMBER",
+    )
+    .await
+    .unwrap();
+    let key_b = bootstrap(
+        &db,
+        &secret,
+        &slug,
+        &format!("b-{secret}"),
+        "B".into(),
+        "MEMBER",
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE projects SET soft_conflict_patterns = '[\"Cargo.toml\",\"migrations\"]'::jsonb WHERE slug=$1")
+        .bind(&slug)
+        .execute(&db)
+        .await
+        .unwrap();
+    let app = app(db.clone(), Some(secret));
+    let start_url = format!("/api/v1/projects/{slug}/tasks/start");
+
+    // Task A reserves Cargo.toml (soft) + src/auth (hard)
+    let (st, _) = http(
+        &app,
+        "POST",
+        &start_url,
+        &key_a,
+        "soft-req-1",
+        json!({
+            "feature_key": "feat-a",
+            "feature_title": "Task A",
+            "agent_client": "codex",
+            "scope": [
+                {"type": "PATH", "path": "Cargo.toml"},
+                {"type": "PATH", "path": "src/auth"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    // 1. Soft-only overlap without acknowledge -> 409 SOFT_CONFLICT_REQUIRES_CONFIRMATION
+    let (st, body) = http(
+        &app,
+        "POST",
+        &start_url,
+        &key_b,
+        "soft-req-2",
+        json!({
+            "feature_key": "feat-b",
+            "feature_title": "Task B",
+            "agent_client": "codex",
+            "scope": [{"type": "PATH", "path": "Cargo.toml"}]
+        }),
+    )
+    .await;
+    assert_eq!(st, 409, "{body}");
+    assert_eq!(body["error"]["code"], "SOFT_CONFLICT_REQUIRES_CONFIRMATION");
+    assert_eq!(
+        body["error"]["details"]["conflicting_tasks"][0]["severity"],
+        "SOFT"
+    );
+
+    // 2. Mixed Soft + Hard overlap WITH acknowledge -> MUST still reject as 409 SCOPE_OVERLAP (Hard wins!)
+    let (st, body) = http(
+        &app,
+        "POST",
+        &start_url,
+        &key_b,
+        "soft-req-3",
+        json!({
+            "feature_key": "feat-b",
+            "feature_title": "Task B",
+            "agent_client": "codex",
+            "scope": [
+                {"type": "PATH", "path": "Cargo.toml"},
+                {"type": "PATH", "path": "src/auth/service.rs"}
+            ],
+            "acknowledge_soft_conflict": true,
+            "override_reason": "trying to bypass hard"
+        }),
+    )
+    .await;
+    assert_eq!(st, 409, "{body}");
+    assert_eq!(body["error"]["code"], "SCOPE_OVERLAP");
+
+    // 3. Soft-only overlap WITH acknowledge + reason -> 201 + warnings + SOFT_CONFLICT_OVERRIDDEN event
+    let (st, body) = http(
+        &app,
+        "POST",
+        &start_url,
+        &key_b,
+        "soft-req-4",
+        json!({
+            "feature_key": "feat-b",
+            "feature_title": "Task B",
+            "agent_client": "codex",
+            "scope": [{"type": "PATH", "path": "Cargo.toml"}],
+            "acknowledge_soft_conflict": true,
+            "override_reason": "adding dependency"
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{body}");
+    assert_eq!(body["warnings"].as_array().unwrap().len(), 1);
+    let override_payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM task_events WHERE project_id=(SELECT id FROM projects WHERE slug=$1)
+         AND event_type='SOFT_CONFLICT_OVERRIDDEN'",
+    )
+    .bind(&slug)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(override_payload["override_reason"], "adding dependency");
+    assert!(override_payload.get("task").is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database via DATABASE_URL"]
+async fn postgres_stale_sweep_and_cleanup_tc013() {
+    let db = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    MIGRATIONS.run(&db).await.unwrap();
+    let secret = Uuid::new_v4().to_string();
+    let slug = format!("stale-{secret}");
+    let key = bootstrap(
+        &db,
+        &secret,
+        &slug,
+        &format!("u-{secret}"),
+        "User".into(),
+        "MEMBER",
+    )
+    .await
+    .unwrap();
+    let admin = bootstrap(
+        &db,
+        &secret,
+        &slug,
+        &format!("adm-{secret}"),
+        "Admin".into(),
+        "ADMIN",
+    )
+    .await
+    .unwrap();
+    let peer = bootstrap(
+        &db,
+        &secret,
+        &slug,
+        &format!("peer-{secret}"),
+        "Peer".into(),
+        "MEMBER",
+    )
+    .await
+    .unwrap();
+    let app = app(db.clone(), Some(secret));
+    let start_url = format!("/api/v1/projects/{slug}/tasks/start");
+
+    let (st, started) = http(
+        &app,
+        "POST",
+        &start_url,
+        &key,
+        "stale-req-1",
+        json!({
+            "feature_key": "stale-feat",
+            "feature_title": "Stale Task",
+            "agent_client": "codex",
+            "scope": [{"type": "PATH", "path": "src/stale"}]
+        }),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let epoch = started["server_epoch"].as_str().unwrap().to_owned();
+
+    // Create a second PAUSED task to verify 72h PAUSED threshold boundary
+    let (st, _) = http(
+        &app,
+        "POST",
+        &start_url,
+        &peer,
+        "stale-paused-1",
+        json!({
+            "feature_key": "paused-feat",
+            "feature_title": "Paused Task",
+            "agent_client": "codex",
+            "scope": [{"type": "PATH", "path": "src/paused"}]
+        }),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let (st, _) = http(
+        &app,
+        "PATCH",
+        &format!("/api/v1/projects/{slug}/tasks/TASK-0002"),
+        &peer,
+        "stale-paused-2",
+        json!({"expected_version": 1, "server_epoch": epoch, "status": "PAUSED"}),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // Backdate TASK-0001 (IN_PROGRESS) 25h, TASK-0002 (PAUSED) 25h, and stale-req-1 25h
+    sqlx::query("UPDATE tasks SET last_heartbeat_at = NOW() - INTERVAL '25 hours' WHERE project_id=(SELECT id FROM projects WHERE slug=$1)")
+        .bind(&slug)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE idempotency_keys SET created_at = NOW() - INTERVAL '25 hours' WHERE project_id=(SELECT id FROM projects WHERE slug=$1) AND key='stale-req-1'")
+        .bind(&slug)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // First sweep: TASK-0001 becomes STALE (25h > 24h), TASK-0002 stays PAUSED (25h < 72h)
+    let swept = sweep_stale_tasks(&db).await.unwrap();
+    assert!(swept >= 1);
+    let detail = tool(
+        &app,
+        &key,
+        "get_task",
+        json!({"task_id": "TASK-0001", "include_events": true}),
+    )
+    .await;
+    assert_eq!(detail["status"], "STALE");
+    assert_eq!(detail["task_version"], 2);
+    assert_eq!(detail["events"][0]["event_type"], "TASK_STALE");
+    assert!(detail["events"][0]["actor_member_id"].is_null());
+    let paused_detail = tool(&app, &peer, "get_task", json!({"task_id": "TASK-0002"})).await;
+    assert_eq!(paused_detail["status"], "PAUSED");
+
+    // Backdate TASK-0002 (PAUSED) 73h -> now swept to STALE
+    sqlx::query("UPDATE tasks SET last_heartbeat_at = NOW() - INTERVAL '73 hours' WHERE project_id=(SELECT id FROM projects WHERE slug=$1) AND display_id='TASK-0002'")
+        .bind(&slug)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(sweep_stale_tasks(&db).await.unwrap() >= 1);
+    let paused_stale = tool(&app, &peer, "get_task", json!({"task_id": "TASK-0002"})).await;
+    assert_eq!(paused_stale["status"], "STALE");
+
+    // While TASK-0001 is STALE, peer cannot reserve overlapping scope
+    let (st, blocked) = http(
+        &app,
+        "POST",
+        &start_url,
+        &peer,
+        "stale-block-1",
+        json!({
+            "feature_key": "peer-overlap",
+            "feature_title": "Overlap",
+            "agent_client": "codex",
+            "scope": [{"type": "PATH", "path": "src/stale/file.rs"}]
+        }),
+    )
+    .await;
+    assert_eq!(st, 409, "{blocked}");
+    assert_eq!(blocked["error"]["code"], "SCOPE_OVERLAP");
+
+    // Zombie client with old version=1 gets TASK_VERSION_MISMATCH
+    let (st, err) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/tasks/TASK-0001/complete"),
+        &key,
+        "stale-req-2",
+        json!({"expected_version": 1, "server_epoch": epoch, "summary": "zombie"}),
+    )
+    .await;
+    assert_eq!(st, 409);
+    assert_eq!(err["error"]["code"], "TASK_VERSION_MISMATCH");
+
+    // Admin reclaims STALE task
+    let (st, reclaimed) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/tasks/TASK-0001/cancel"),
+        &admin,
+        "stale-req-3",
+        json!({
+            "expected_version": 2,
+            "server_epoch": epoch,
+            "termination_reason": "RECLAIMED_STALE",
+            "cancel_reason": "abandoned session"
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{reclaimed}");
+    assert_eq!(reclaimed["status"], "CANCELLED");
+    assert!(reclaimed["completed_at"].is_null());
+
+    // Zombie client after reclaim with pre-reclaim version=2 gets TASK_VERSION_MISMATCH
+    let (st, post_reclaim) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/tasks/TASK-0001/complete"),
+        &key,
+        "stale-req-4",
+        json!({"expected_version": 2, "server_epoch": epoch, "summary": "zombie-after-reclaim"}),
+    )
+    .await;
+    assert_eq!(st, 409);
+    assert_eq!(post_reclaim["error"]["code"], "TASK_VERSION_MISMATCH");
+
+    // Cleanup deletes expired stale-req-1 while keeping fresh stale-req-3
+    let deleted = cleanup_idempotency_keys(&db, 24).await.unwrap();
+    assert!(deleted >= 1);
+    let old_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM idempotency_keys WHERE project_id=(SELECT id FROM projects WHERE slug=$1) AND key='stale-req-1')",
+    )
+    .bind(&slug)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let fresh_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM idempotency_keys WHERE project_id=(SELECT id FROM projects WHERE slug=$1) AND key='stale-req-3')",
+    )
+    .bind(&slug)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(!old_exists);
+    assert!(fresh_exists);
+}
