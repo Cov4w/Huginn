@@ -101,6 +101,31 @@ impl Command {
                 clean(&mut x.cancel_reason, 200)?;
                 (&mut x.project_id, Some(&x.idempotency_key))
             }
+            Self::ReconcileTask(x) => {
+                if !admin {
+                    return Err(error(403, "FORBIDDEN"));
+                }
+                clean(&mut x.member_external_key, 64)?;
+                feature(&mut x.feature_key)?;
+                scopes(&mut x.scope, true)?;
+                require(!x.scope.is_empty())?;
+                clean(&mut x.feature_title, 120)?;
+                clean(&mut x.agent_client, 64)?;
+                optional(&mut x.agent_model, 64)?;
+                optional(&mut x.git_branch, 128)?;
+                optional(&mut x.receipt_note, 200)?;
+                (&mut x.project_id, Some(&x.idempotency_key))
+            }
+            Self::RecoveryState(x) => {
+                if !admin {
+                    return Err(error(403, "FORBIDDEN"));
+                }
+                require(matches!(
+                    x.recovery_state.as_str(),
+                    "NORMAL" | "RECONCILING"
+                ))?;
+                (&mut x.project_id, Some(&x.idempotency_key))
+            }
         };
         a.authorize(project.take().as_deref())?;
         if let Some(k) = key {
@@ -113,7 +138,16 @@ impl Command {
     }
 }
 
-pub async fn execute(db: &PgPool, a: &Actor, mut cmd: Command) -> Result<(u16, Value)> {
+pub async fn execute(db: &PgPool, a: &Actor, cmd: Command) -> Result<(u16, Value)> {
+    execute_with_s3(db, a, None, cmd).await
+}
+
+pub async fn execute_with_s3(
+    db: &PgPool,
+    a: &Actor,
+    s3: Option<&s3::S3Config>,
+    mut cmd: Command,
+) -> Result<(u16, Value)> {
     let key = cmd.normalize(a)?;
     let mut tx = db.begin().await?;
     let query = if key.is_some() {
@@ -134,7 +168,9 @@ pub async fn execute(db: &PgPool, a: &Actor, mut cmd: Command) -> Result<(u16, V
     let mut body = json!({"schema_version":"1.0","_trust_boundary":TRUST,"project_id":a.project,"project_slug":a.slug,"server_epoch":p.server_epoch,"context_version":p.context_version});
     let mut status = 200;
     if let Some(key) = key {
-        if p.recovery_state != "NORMAL" {
+        let is_admin_recovery =
+            matches!(cmd, Command::ReconcileTask(_) | Command::RecoveryState(_));
+        if !is_admin_recovery && p.recovery_state != "NORMAL" {
             return Err(error(503, "PROJECT_RECONCILING"));
         }
         let hash =
@@ -158,8 +194,63 @@ pub async fn execute(db: &PgPool, a: &Actor, mut cmd: Command) -> Result<(u16, V
             }
             return Ok((code as u16, saved));
         }
+        if let Command::RecoveryState(x) = &cmd {
+            let old_state = p.recovery_state.clone();
+            let entering_reconciling =
+                x.recovery_state == "RECONCILING" && old_state != "RECONCILING";
+            let new_epoch = if entering_reconciling
+                || (x.recovery_state == "RECONCILING" && x.rotate_epoch == Some(true))
+            {
+                format!("ep_{}", Uuid::new_v4())
+            } else {
+                p.server_epoch.clone()
+            };
+            p.context_version += 1;
+            sqlx::query(
+                "UPDATE projects
+                 SET recovery_state=$2, server_epoch=$3, context_version=$4, updated_at=statement_timestamp()
+                 WHERE id=$1",
+            )
+            .bind(a.project)
+            .bind(&x.recovery_state)
+            .bind(&new_epoch)
+            .bind(p.context_version)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO task_events(project_id,task_id,actor_member_id,event_type,context_version,payload,created_at)
+                 VALUES($1,NULL,$2,'RECOVERY_STATE_CHANGED',$3,$4,statement_timestamp())",
+            )
+            .bind(a.project)
+            .bind(a.member)
+            .bind(p.context_version)
+            .bind(json!({
+                "from": old_state,
+                "to": &x.recovery_state,
+                "server_epoch": &new_epoch
+            }))
+            .execute(&mut *tx)
+            .await?;
+            body["context_version"] = json!(p.context_version);
+            body["server_epoch"] = json!(new_epoch);
+            body["recovery_state"] = json!(&x.recovery_state);
+            sqlx::query(
+                "INSERT INTO idempotency_keys(project_id,member_id,key,request_hash,response_status,response_body)
+                 VALUES($1,$2,$3,$4,$5,$6)",
+            )
+            .bind(a.project)
+            .bind(a.member)
+            .bind(key)
+            .bind(hash)
+            .bind(200i16)
+            .bind(&body)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok((200, body));
+        }
         let patterns = soft_patterns(&p.soft_conflict_patterns);
-        let (id, event, overridden, override_reason) = match &cmd {
+        let (id, event, overridden, override_reason, receipt_note) = match &cmd {
             Command::Start(x) => {
                 let overridden = reject_conflicts(
                     &mut tx,
@@ -204,9 +295,84 @@ pub async fn execute(db: &PgPool, a: &Actor, mut cmd: Command) -> Result<(u16, V
                 add(&mut tx, a, id, &x.scope).await?;
                 status = 201;
                 p.next_task_seq += 1;
-                (id, "TASK_STARTED", overridden, x.override_reason.as_deref())
+                (
+                    id,
+                    "TASK_STARTED",
+                    overridden,
+                    x.override_reason.as_deref(),
+                    None,
+                )
             }
-            _ => change(&mut tx, a, &p, &patterns, &cmd).await?,
+            Command::ReconcileTask(x) => {
+                if p.recovery_state != "RECONCILING" {
+                    return Err(error(409, "INVALID_STATE_TRANSITION"));
+                }
+                let target_member: Uuid = sqlx::query_scalar(
+                    "SELECT pm.member_id
+                     FROM project_members pm
+                     JOIN members m ON m.id = pm.member_id
+                     WHERE pm.project_id=$1 AND m.external_key=$2 AND m.is_active",
+                )
+                .bind(a.project)
+                .bind(&x.member_external_key)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| error(404, "MEMBER_NOT_FOUND"))?;
+                reject_conflicts(
+                    &mut tx,
+                    a,
+                    &patterns,
+                    Some(&x.feature_key),
+                    &x.scope,
+                    None,
+                    false,
+                )
+                .await?;
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM tasks WHERE project_id=$1 AND member_id=$2 AND status IN
+                     ('IN_PROGRESS','PAUSED','STALE')",
+                )
+                .bind(a.project)
+                .bind(target_member)
+                .fetch_one(&mut *tx)
+                .await?;
+                if count >= 5 {
+                    return Err(error(429, "ACTIVE_TASK_LIMIT_EXCEEDED"));
+                }
+                let id = sqlx::query_scalar(
+                    "INSERT INTO
+                     tasks(project_id,display_id,member_id,agent_client,agent_model,
+                           feature_key,feature_title,
+                           git_branch,status,started_at,updated_at,last_heartbeat_at)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'IN_PROGRESS',
+                             statement_timestamp(),statement_timestamp(),statement_timestamp())
+                     RETURNING id",
+                )
+                .bind(a.project)
+                .bind(format!("TASK-{:04}", p.next_task_seq))
+                .bind(target_member)
+                .bind(&x.agent_client)
+                .bind(&x.agent_model)
+                .bind(&x.feature_key)
+                .bind(&x.feature_title)
+                .bind(&x.git_branch)
+                .fetch_one(&mut *tx)
+                .await?;
+                add(&mut tx, a, id, &x.scope).await?;
+                status = 201;
+                p.next_task_seq += 1;
+                (
+                    id,
+                    "TASK_RECONCILED",
+                    vec![],
+                    None,
+                    x.receipt_note.as_deref(),
+                )
+            }
+            _ => {
+                let (id, ev, ov, reason) = change(&mut tx, a, &p, &patterns, &cmd).await?;
+                (id, ev, ov, reason, None)
+            }
         };
         p.context_version += 1;
         sqlx::query(
@@ -223,7 +389,9 @@ pub async fn execute(db: &PgPool, a: &Actor, mut cmd: Command) -> Result<(u16, V
             "INSERT INTO
              task_events(project_id,task_id,actor_member_id,event_type,context_version,
                          payload,created_at)
-             SELECT project_id,id,$3,$4,$5,jsonb_build_object('task',task),
+             SELECT project_id,id,$3,$4,$5,
+                    CASE WHEN $6::text IS NULL THEN jsonb_build_object('task',task)
+                         ELSE jsonb_build_object('task',task,'receipt_note',$6) END,
                     statement_timestamp() FROM
              task_snapshot WHERE project_id=$1 AND id=$2 RETURNING payload->'task'",
         )
@@ -232,6 +400,7 @@ pub async fn execute(db: &PgPool, a: &Actor, mut cmd: Command) -> Result<(u16, V
         .bind(a.member)
         .bind(event)
         .bind(p.context_version)
+        .bind(receipt_note)
         .fetch_one(&mut *tx)
         .await?;
         if !overridden.is_empty() {
@@ -320,7 +489,7 @@ pub async fn execute(db: &PgPool, a: &Actor, mut cmd: Command) -> Result<(u16, V
                 }
             }
             Command::Context(_) | Command::List(_) => {
-                context::page(&mut tx, a, &p, cmd, &mut body).await?
+                context::page(&mut tx, a, &p, s3, cmd, &mut body).await?
             }
             _ => unreachable!(),
         }

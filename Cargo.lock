@@ -1659,12 +1659,15 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "hex",
+ "hmac",
  "schemars",
  "serde",
  "serde_json",
  "sha2",
  "sqlx",
  "tracing",
+ "url",
  "uuid",
 ]
 
