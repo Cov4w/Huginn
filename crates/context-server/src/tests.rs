@@ -49,7 +49,7 @@ async fn postgres_schema() {
     assert_eq!(ready(&db, true).await, Err(StatusCode::SERVICE_UNAVAILABLE));
 }
 
-use context_server::{bootstrap, issue_key, revoke_key, rotate_key};
+use context_server::{bootstrap, issue_key, recovery_complete, revoke_key, rotate_key};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -99,7 +99,7 @@ async fn transports_reject_cross_project_before_database_access() {
         member: Uuid::new_v4(),
         role: "MEMBER".into(),
     };
-    let router = routes(pool.clone())
+    let router = routes(pool.clone(), None)
         .layer(axum::Extension(actor))
         .with_state(pool.clone());
     let mcp = tool(
@@ -1029,4 +1029,229 @@ async fn postgres_key_lifecycle_and_rate_limit() {
             .0,
         401
     );
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database via DATABASE_URL"]
+async fn postgres_recovery_reconcile_and_fallback_tc014_tc015() {
+    let db = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    MIGRATIONS.run(&db).await.unwrap();
+    let secret = Uuid::new_v4().to_string();
+    let slug = format!("rec-{secret}");
+    let admin = bootstrap(
+        &db,
+        &secret,
+        &slug,
+        &format!("adm-{secret}"),
+        "Admin".into(),
+        "ADMIN",
+    )
+    .await
+    .unwrap();
+    let member_ext = format!("dev-{secret}");
+    let member = bootstrap(&db, &secret, &slug, &member_ext, "Dev".into(), "MEMBER")
+        .await
+        .unwrap();
+    let s3 = Arc::new(
+        S3Config::new(
+            "https://acct.r2.cloudflarestorage.com".into(),
+            "huginn-test".into(),
+            "auto".into(),
+            "AKIAEXAMPLE".into(),
+            "secret-key-example".into(),
+            86_400,
+        )
+        .unwrap(),
+    );
+    let app = app_with_s3(
+        db.clone(),
+        Some(secret),
+        HashSet::new(),
+        RateLimiter::with_bursts(100.0, 100.0),
+        Some(s3),
+    );
+    let base = format!("/api/v1/projects/{slug}");
+
+    // TC-014: Live get_context (both REST and MCP) includes project-scoped SigV4 Presigned GET URL
+    let (st, ctx_live) = http(
+        &app,
+        "GET",
+        &format!("{base}/context"),
+        &member,
+        "unused",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let fallback_url = ctx_live["fallback"]["context_presigned_url"]
+        .as_str()
+        .unwrap();
+    assert!(fallback_url.contains("/latest/context.json?X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+    assert!(ctx_live["fallback"]["expires_at"].is_string());
+    let mcp_ctx = tool(&app, &member, "get_context", json!({})).await;
+    assert!(
+        mcp_ctx["fallback"]["context_presigned_url"]
+            .as_str()
+            .unwrap()
+            .contains("/latest/context.json?X-Amz-Algorithm=AWS4-HMAC-SHA256")
+    );
+    let old_epoch = ctx_live["server_epoch"].as_str().unwrap().to_owned();
+
+    // TC-015: Entering RECONCILING (project-scoped to keep parallel CI tests isolated) rotates epoch
+    let (st, entered) = http(
+        &app,
+        "POST",
+        &format!("{base}/admin/recovery-state"),
+        &admin,
+        "rec-enter-1",
+        json!({"recovery_state": "RECONCILING"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{entered}");
+    assert_eq!(entered["recovery_state"], "RECONCILING");
+    assert_ne!(entered["server_epoch"].as_str().unwrap(), old_epoch);
+    let (st, ctx_rec) = http(
+        &app,
+        "GET",
+        &format!("{base}/context"),
+        &member,
+        "unused",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(ctx_rec["recovery_state"], "RECONCILING");
+    assert_eq!(ctx_rec["read_only"], true);
+    assert_ne!(ctx_rec["server_epoch"].as_str().unwrap(), old_epoch);
+
+    // Normal MEMBER start_task is blocked with 503 PROJECT_RECONCILING
+    let (st, err) = http(
+        &app,
+        "POST",
+        &format!("{base}/tasks/start"),
+        &member,
+        "rec-block-1",
+        json!({
+            "feature_key": "blocked-feat",
+            "feature_title": "Blocked",
+            "agent_client": "codex",
+            "scope": [{"type": "PATH", "path": "src/auth"}]
+        }),
+    )
+    .await;
+    assert_eq!(st, 503);
+    assert_eq!(err["error"]["code"], "PROJECT_RECONCILING");
+
+    // Non-ADMIN calling /admin/reconcile-task is rejected with 403
+    let (st, _) = http(
+        &app,
+        "POST",
+        &format!("{base}/admin/reconcile-task"),
+        &member,
+        "rec-unauth-1",
+        json!({
+            "member_external_key": member_ext,
+            "feature_key": "lost-feat",
+            "feature_title": "Lost Task",
+            "agent_client": "codex",
+            "scope": [{"type": "PATH", "path": "src/auth"}]
+        }),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // ADMIN reconciles the lost task from local receipt -> 201 Created
+    let (st, rec_task) = http(
+        &app,
+        "POST",
+        &format!("{base}/admin/reconcile-task"),
+        &admin,
+        "rec-adm-1",
+        json!({
+            "member_external_key": member_ext,
+            "feature_key": "lost-feat",
+            "feature_title": "Lost Task",
+            "agent_client": "codex",
+            "scope": [{"type": "PATH", "path": "src/auth"}],
+            "receipt_note": "reconciled from ~/.tcrs/receipts"
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{rec_task}");
+    assert_eq!(rec_task["task_id"], "TASK-0001");
+
+    // ADMIN transitions recovery_state back to NORMAL
+    let (st, norm) = http(
+        &app,
+        "POST",
+        &format!("{base}/admin/recovery-state"),
+        &admin,
+        "rec-adm-2",
+        json!({"recovery_state": "NORMAL"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{norm}");
+    assert_eq!(norm["recovery_state"], "NORMAL");
+
+    // After NORMAL, overlapping scope is properly blocked with 409 SCOPE_OVERLAP (split-brain prevented!)
+    let (st, overlap_err) = http(
+        &app,
+        "POST",
+        &format!("{base}/tasks/start"),
+        &admin,
+        "rec-post-1",
+        json!({
+            "feature_key": "dup-feat",
+            "feature_title": "Dup",
+            "agent_client": "codex",
+            "scope": [{"type": "PATH", "path": "src/auth/service.rs"}]
+        }),
+    )
+    .await;
+    assert_eq!(st, 409, "{overlap_err}");
+    assert_eq!(overlap_err["error"]["code"], "SCOPE_OVERLAP");
+
+    // CLI helper recovery_complete succeeds & records RECOVERY_STATE_CHANGED system audit event
+    recovery_complete(&db, &slug).await.unwrap();
+    let rec_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task_events WHERE project_id=(SELECT id FROM projects WHERE slug=$1)
+         AND event_type='RECOVERY_STATE_CHANGED'",
+    )
+    .bind(&slug)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(rec_events >= 3);
+
+    // Replaying an admin idempotency key after a subsequent epoch rotation returns 409 SERVER_EPOCH_MISMATCH
+    let (st, _) = http(
+        &app,
+        "POST",
+        &format!("{base}/admin/recovery-state"),
+        &admin,
+        "rec-enter-2",
+        json!({"recovery_state": "RECONCILING"}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, stale_replay) = http(
+        &app,
+        "POST",
+        &format!("{base}/admin/reconcile-task"),
+        &admin,
+        "rec-adm-1",
+        json!({
+            "member_external_key": member_ext,
+            "feature_key": "lost-feat",
+            "feature_title": "Lost Task",
+            "agent_client": "codex",
+            "scope": [{"type": "PATH", "path": "src/auth"}],
+            "receipt_note": "reconciled from ~/.tcrs/receipts"
+        }),
+    )
+    .await;
+    assert_eq!(st, 409, "{stale_replay}");
+    assert_eq!(stale_replay["error"]["code"], "SERVER_EPOCH_MISMATCH");
 }

@@ -455,6 +455,94 @@ pub async fn rotate_key(
     Ok(raw)
 }
 
+/// Immediately after pg_restore, put all projects into RECONCILING with a fresh server_epoch,
+/// incrementing context_version and recording RECOVERY_STATE_CHANGED in the same transaction.
+pub async fn recovery_begin_all(db: &PgPool) -> Result<u64> {
+    let mut tx = db.begin().await?;
+    sqlx::query("SET LOCAL TIME ZONE 'UTC'")
+        .execute(&mut *tx)
+        .await?;
+    let rows: Vec<(Uuid, String, i64)> = sqlx::query_as(
+        "SELECT id, recovery_state, context_version
+         FROM projects
+         ORDER BY id
+         FOR NO KEY UPDATE",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for (id, old_state, ctx_ver) in &rows {
+        let new_epoch = format!("ep_{}", Uuid::new_v4());
+        let new_ver = ctx_ver + 1;
+        sqlx::query(
+            "UPDATE projects
+             SET recovery_state = 'RECONCILING',
+                 server_epoch = $2,
+                 context_version = $3,
+                 updated_at = statement_timestamp()
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&new_epoch)
+        .bind(new_ver)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO task_events(project_id,task_id,actor_member_id,event_type,context_version,payload,created_at)
+             VALUES($1,NULL,NULL,'RECOVERY_STATE_CHANGED',$2,$3,statement_timestamp())",
+        )
+        .bind(id)
+        .bind(new_ver)
+        .bind(json!({"from": old_state, "to": "RECONCILING", "server_epoch": new_epoch}))
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(rows.len() as u64)
+}
+
+pub async fn recovery_complete(db: &PgPool, slug: &str) -> Result<()> {
+    let mut tx = db.begin().await?;
+    sqlx::query("SET LOCAL TIME ZONE 'UTC'")
+        .execute(&mut *tx)
+        .await?;
+    let Some((id, old_state, ctx_ver, epoch)): Option<(Uuid, String, i64, String)> =
+        sqlx::query_as(
+            "SELECT id, recovery_state, context_version, server_epoch
+         FROM projects
+         WHERE slug = $1
+         FOR NO KEY UPDATE",
+        )
+        .bind(slug)
+        .fetch_optional(&mut *tx)
+        .await?
+    else {
+        return Err(error(404, "PROJECT_NOT_FOUND"));
+    };
+    let new_ver = ctx_ver + 1;
+    sqlx::query(
+        "UPDATE projects
+         SET recovery_state = 'NORMAL',
+             context_version = $2,
+             updated_at = statement_timestamp()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(new_ver)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO task_events(project_id,task_id,actor_member_id,event_type,context_version,payload,created_at)
+         VALUES($1,NULL,NULL,'RECOVERY_STATE_CHANGED',$2,$3,statement_timestamp())",
+    )
+    .bind(id)
+    .bind(new_ver)
+    .bind(json!({"from": old_state, "to": "NORMAL", "server_epoch": epoch}))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 #[derive(sqlx::FromRow)]
 struct AuthRow {
     credential_id: Uuid,

@@ -44,6 +44,7 @@ pub async fn page(
     db: &mut PgConnection,
     a: &Actor,
     p: &Project,
+    s3: Option<&s3::S3Config>,
     cmd: Command,
     body: &mut Value,
 ) -> Result<()> {
@@ -159,7 +160,15 @@ pub async fn page(
         body["recovery_state"] = json!(p.recovery_state);
         body["generated_at"] = json!(now);
         body["data_source"] = json!("LIVE_SERVER");
-        body["fallback"] = Value::Null;
+        body["fallback"] = s3
+            .and_then(|cfg| s3::presign_get_url(cfg, &s3::latest_context_key(a.project), now).ok())
+            .map(|(url, expires_at)| {
+                json!({
+                    "context_presigned_url": url,
+                    "expires_at": expires_at.to_rfc3339()
+                })
+            })
+            .unwrap_or(Value::Null);
         body["backup_age_minutes"] = Value::Null;
     } else {
         body["tasks"] = json!([])

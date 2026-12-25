@@ -32,12 +32,13 @@ use std::{
 };
 use tcrs_core::{
     Actor, Cancel, Check, Command, Complete, Context, Error, Get, List, Start, Update,
-    cleanup_idempotency_keys, error, execute, sweep_stale_tasks,
+    cleanup_idempotency_keys, error, execute, execute_with_s3, s3::S3Config, sweep_stale_tasks,
 };
 
 #[derive(Clone)]
 struct Huginn {
     db: PgPool,
+    s3: Option<Arc<S3Config>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -46,7 +47,7 @@ impl Huginn {
         let Some(a) = parts.extensions.get::<Actor>() else {
             return CallToolResult::structured_error(error(401, "UNAUTHORIZED").body());
         };
-        match execute(&self.db, a, cmd).await {
+        match execute_with_s3(&self.db, a, self.s3.as_deref(), cmd).await {
             Ok((_, v)) => CallToolResult::structured(v),
             Err(e) => CallToolResult::structured_error(e.body()),
         }
@@ -236,7 +237,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     MIGRATIONS.run(&pool).await?;
 
-    let app = app_with_config(pool.clone(), pepper(), allowed_origins());
+    let app = app_with_s3(
+        pool.clone(),
+        pepper(),
+        allowed_origins(),
+        RateLimiter::new(),
+        S3Config::from_env().map(Arc::new),
+    );
     let addr = std::env::var("HUGINN_BIND").unwrap_or_else(|_| "127.0.0.1:18765".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(bind = %addr, max_connections = max_conns, "context-server listening");
@@ -317,9 +324,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn routes(pool: PgPool) -> Router<PgPool> {
+fn routes(pool: PgPool, s3: Option<Arc<S3Config>>) -> Router<PgPool> {
     let server = Huginn {
         db: pool.clone(),
+        s3: s3.clone(),
         tool_router: Huginn::tool_router(),
     };
     let mcp: StreamableHttpService<Huginn, LocalSessionManager> = StreamableHttpService::new(
@@ -336,10 +344,13 @@ fn routes(pool: PgPool) -> Router<PgPool> {
         .route("/tasks/start", post(write))
         .route("/tasks/check-conflict", post(write))
         .route("/tasks/{task_id}/complete", post(write))
-        .route("/tasks/{task_id}/cancel", post(write));
+        .route("/tasks/{task_id}/cancel", post(write))
+        .route("/admin/reconcile-task", post(write))
+        .route("/admin/recovery-state", post(write));
     Router::new()
         .nest("/api/v1/projects/{project_id}", api)
         .route_service("/mcp", mcp)
+        .layer(axum::Extension(s3))
 }
 
 #[derive(Clone)]
@@ -355,15 +366,27 @@ fn app(pool: PgPool, secret: Option<String>) -> Router {
     app_with_config(pool, secret, HashSet::new())
 }
 
+#[cfg(test)]
 fn app_with_config(pool: PgPool, secret: Option<String>, origins: HashSet<String>) -> Router {
     app_with_limiter(pool, secret, origins, RateLimiter::new())
 }
 
+#[cfg(test)]
 fn app_with_limiter(
     pool: PgPool,
     secret: Option<String>,
     origins: HashSet<String>,
     limiter: RateLimiter,
+) -> Router {
+    app_with_s3(pool, secret, origins, limiter, None)
+}
+
+fn app_with_s3(
+    pool: PgPool,
+    secret: Option<String>,
+    origins: HashSet<String>,
+    limiter: RateLimiter,
+    s3: Option<Arc<S3Config>>,
 ) -> Router {
     let auth_ready = secret.is_some()
         || std::env::var("HUGINN_ALLOW_UNCONFIGURED_READY").as_deref() == Ok("true");
@@ -374,7 +397,7 @@ fn app_with_limiter(
         origins: Arc::new(origins),
         limiter: Arc::new(limiter),
     };
-    routes(pool.clone())
+    routes(pool.clone(), s3)
         .layer(middleware::from_fn_with_state(state, auth))
         .layer(middleware::from_fn(|req, next| {
             request_timeout(Duration::from_secs(10), req, next)
@@ -515,11 +538,18 @@ async fn run(db: PgPool, a: Actor, project: &str, cmd: Command) -> Response {
 async fn read_context(
     State(db): State<PgPool>,
     axum::Extension(a): axum::Extension<Actor>,
+    axum::Extension(s3): axum::Extension<Option<Arc<S3Config>>>,
     Path(project): Path<String>,
     q: Result<Query<Context>, QueryRejection>,
 ) -> Response {
     let Ok(Query(q)) = q else { return invalid() };
-    run(db, a, &project, Command::Context(q)).await
+    if let Err(e) = a.authorize(Some(&project)) {
+        return failure(e);
+    }
+    match execute_with_s3(&db, &a, s3.as_deref(), Command::Context(q)).await {
+        Ok((status, v)) => (StatusCode::from_u16(status).unwrap(), Json(v)).into_response(),
+        Err(e) => failure(e),
+    }
 }
 async fn list(
     State(db): State<PgPool>,
@@ -571,6 +601,8 @@ async fn write(
         Some("complete") => "Complete",
         Some("cancel") => "Cancel",
         Some("check-conflict") => "Check",
+        Some("reconcile-task") => "ReconcileTask",
+        Some("recovery-state") => "RecoveryState",
         _ if method == Method::PATCH => "Update",
         _ => return invalid(),
     };

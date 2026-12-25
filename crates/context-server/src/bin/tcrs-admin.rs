@@ -1,11 +1,16 @@
-use context_server::{MIGRATIONS, bootstrap, issue_key, pepper, revoke_key, rotate_key};
+use context_server::{
+    MIGRATIONS, bootstrap, issue_key, pepper, recovery_begin_all, recovery_complete, revoke_key,
+    rotate_key,
+};
 use sqlx::PgPool;
 
 const USAGE: &str = "Usage:
   tcrs-admin bootstrap PROJECT_SLUG MEMBER_KEY DISPLAY_NAME ADMIN|MEMBER|READONLY
   tcrs-admin key issue PROJECT_SLUG MEMBER_KEY LABEL [EXPIRES_DAYS]
   tcrs-admin key revoke PROJECT_SLUG KEY_PREFIX
-  tcrs-admin key rotate PROJECT_SLUG MEMBER_KEY LABEL [EXPIRES_DAYS]";
+  tcrs-admin key rotate PROJECT_SLUG MEMBER_KEY LABEL [EXPIRES_DAYS]
+  tcrs-admin recovery begin-all
+  tcrs-admin recovery complete PROJECT_SLUG";
 
 fn parse_days(raw: Option<&String>) -> Result<Option<i32>, &'static str> {
     match raw {
@@ -58,6 +63,17 @@ async fn main() -> Result<(), &'static str> {
                     .await
                     .map_err(|e| e.code)?;
                 println!("revoked");
+            }
+            _ => return Err(USAGE),
+        },
+        Some("recovery") => match args.get(1).map(String::as_str) {
+            Some("begin-all") if args.len() == 2 => {
+                let count = recovery_begin_all(&db).await.map_err(|e| e.code)?;
+                println!("reconciling={count}");
+            }
+            Some("complete") if args.len() == 3 => {
+                recovery_complete(&db, &args[2]).await.map_err(|e| e.code)?;
+                println!("normal");
             }
             _ => return Err(USAGE),
         },
