@@ -27,8 +27,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tcrs_core::{
-    Actor, Cancel, Check, Command, Complete, Context, Error, Get, List, Start, Update, error,
-    execute,
+    Actor, Cancel, Check, Command, Complete, Context, Error, Get, List, Start, Update,
+    cleanup_idempotency_keys, error, execute, sweep_stale_tasks,
 };
 
 #[derive(Clone)]
@@ -186,32 +186,75 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(bind = %addr, max_connections = max_conns, "context-server listening");
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let (maint_tx, mut maint_rx) = tokio::sync::watch::channel(false);
+    let maint_pool = pool.clone();
+    let mut maint_task = tokio::spawn(async move {
+        let mut stale_tick = tokio::time::interval(Duration::from_secs(60));
+        let mut cleanup_tick = tokio::time::interval(Duration::from_secs(3600));
+        stale_tick.tick().await;
+        cleanup_tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = maint_rx.changed() => break,
+                _ = stale_tick.tick() => {
+                    match sweep_stale_tasks(&maint_pool).await {
+                        Ok(n) if n > 0 => tracing::info!(transitioned = n, "swept stale tasks"),
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!(code = e.code, "stale task sweep failed"),
+                    }
+                }
+                _ = cleanup_tick.tick() => {
+                    let ttl = std::env::var("HUGINN_IDEMPOTENCY_TTL_HOURS")
+                        .ok()
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .unwrap_or(24);
+                    match cleanup_idempotency_keys(&maint_pool, ttl).await {
+                        Ok(n) if n > 0 => tracing::info!(deleted = n, "cleaned expired idempotency keys"),
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!(code = e.code, "idempotency cleanup failed"),
+                    }
+                }
+            }
+        }
+    });
     let signal = async move {
         shutdown_signal().await;
+        let _ = maint_tx.send(true);
         let _ = shutdown_tx.send(());
     };
     let mut serve = std::pin::pin!(std::future::IntoFuture::into_future(
         axum::serve(listener, app).with_graceful_shutdown(signal)
     ));
     let drain_budget = Duration::from_secs(15);
-    let mut drain_started = None;
+    let mut deadline = None;
     tokio::select! {
         res = &mut serve => { res?; }
         _ = shutdown_rx => {
-            let started = Instant::now();
-            drain_started = Some(started);
-            match tokio::time::timeout(drain_budget, &mut serve).await {
+            let d = Instant::now() + drain_budget;
+            deadline = Some(d);
+            match tokio::time::timeout(d.saturating_duration_since(Instant::now()), &mut serve).await {
                 Ok(res) => res?,
                 Err(_) => tracing::warn!("graceful shutdown drain timed out after 15s"),
             }
         }
     }
-    let close_budget = drain_started
-        .map(|s| drain_budget.saturating_sub(s.elapsed()))
-        .unwrap_or(Duration::from_secs(5));
-    if tokio::time::timeout(close_budget, pool.close())
-        .await
-        .is_err()
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+    if tokio::time::timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        &mut maint_task,
+    )
+    .await
+    .is_err()
+    {
+        maint_task.abort();
+        tracing::warn!("maintenance task aborted on shutdown deadline");
+    }
+    if tokio::time::timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        pool.close(),
+    )
+    .await
+    .is_err()
     {
         tracing::warn!("database pool close timed out during shutdown");
     }
