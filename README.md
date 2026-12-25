@@ -10,7 +10,7 @@
 
 ## 개발 단계
 
-현재 Phase 0에서 Codex CLI와 Streamable HTTP MCP 연결을 검증합니다. 첫 구현은 메모리에만 작업을 저장하므로 재시작하면 예약이 사라집니다. 실제 팀의 작업 관리에는 아직 사용하지 마세요.
+Phase 0에서 Codex CLI와 Streamable HTTP MCP 연결을 검증했습니다. Phase 1 첫 단계에서 서버 시작 시 PostgreSQL 스키마를 적용하고 `/ready`로 DB 연결을 점검합니다. 작업 등록과 조회는 아직 메모리를 사용하므로 재시작하면 예약이 사라집니다. 실제 팀의 작업 관리에는 아직 사용하지 마세요.
 
 | 단계 | 목표 |
 | --- | --- |
@@ -28,9 +28,15 @@
 - [에이전트 협업 규칙](AGENTS.md)
 - [브랜치와 코드 리뷰 절차](docs/GIT_BRANCH_STRATEGY.md)
 
-## Phase 0 실행
+## Docker Compose 실행
 
-Docker Compose로 저장소 루트에서 실행합니다. 초기 빌드에는 몇 분이 걸릴 수 있습니다.
+최초 실행 전에 저장소 루트의 `.env`에 `POSTGRES_PASSWORD`를 설정합니다. 아래 명령은 새 파일만 만듭니다. 기존 파일이 있다면 URL에 안전한 임의의 16진수 비밀번호를 직접 추가하세요. 초기화한 볼륨을 재사용할 때는 기존 비밀번호를 유지합니다.
+
+```sh
+(umask 077; set -C; printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)" > .env)
+```
+
+PostgreSQL 포트는 호스트에 게시하지 않습니다. 서버가 시작되면 다음 순서로 확인합니다.
 
 ```sh
 docker compose up -d --build
@@ -56,11 +62,11 @@ codex mcp add huginn --url http://127.0.0.1:18765/mcp
 
 ## 로컬 개발
 
-Rust 1.94 이상에서 다음 명령으로 검사하고 실행합니다. 같은 포트의 Compose 서비스와 동시에 실행하지 마세요.
+Rust 1.94 이상에서 별도 PostgreSQL 17 테스트 DB의 연결 문자열을 `DATABASE_URL`에 설정합니다. 통합 테스트와 서버 기동 시 해당 DB에 마이그레이션이 적용됩니다. 같은 포트의 Compose 서비스와 동시에 실행하지 마세요.
 
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
+cargo test --locked --workspace -- --include-ignored
 cargo run --locked -p context-server
 ```

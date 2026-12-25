@@ -2,6 +2,7 @@ FROM rust:1.94-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
+COPY migrations migrations
 RUN cargo test --locked --workspace --release && cargo build --locked --release -p context-server
 
 FROM debian:bookworm-slim

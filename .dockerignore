@@ -2,3 +2,5 @@
 !Cargo.*
 !crates/
 !crates/**
+!migrations/
+!migrations/**
