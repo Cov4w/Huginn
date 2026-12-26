@@ -47,6 +47,17 @@ docker compose --profile backup up -d --build context-server backup-worker
 docker compose --profile backup run --rm backup-worker --once
 ```
 
+### Google Drive 등 rclone 백엔드 선택 (`--backend rclone`)
+
+S3/R2 대신 Google Drive 등 `rclone` 원격 저장소로 백업할 때는 CLI 플래그 또는 환경변수로 백엔드를 전환합니다. (단, `rclone` 백엔드는 서버의 S3 SigV4 자동 Fallback Presigned URL을 발급하지 않으므로 장애 시 원격 폴더의 `projects/<project_id>/latest/context.json`을 직접 열람합니다.)
+
+1. 호스트에서 `rclone config`로 원격(예: `gdrive`)을 생성하고 설정 파일 권한을 제한합니다(`chmod 600`).
+2. `.env`에 `BACKUP_BACKEND=rclone`, `RCLONE_REMOTE=gdrive:Huginn-Backups`, `RCLONE_CONFIG=/config/rclone/rclone.conf`를 설정하고 `rclone.conf`를 컨테이너 `/config/rclone`에 마운트합니다.
+3. 수동 1회 검증:
+```sh
+docker compose --profile backup run --rm backup-worker --once --backend rclone --rclone-remote gdrive:Huginn-Backups
+```
+
 ---
 
 ## 4. 장애 복구 절차 (Disaster Recovery — 목표 RTO ≤ 30분)

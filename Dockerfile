@@ -12,6 +12,7 @@ USER 65534:65534
 ENTRYPOINT ["context-server"]
 
 FROM postgres:17-bookworm AS backup-worker
+RUN apt-get update && apt-get install -y --no-install-recommends rclone ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/backup-worker /usr/local/bin/
 USER 65534:65534
 ENTRYPOINT ["backup-worker"]

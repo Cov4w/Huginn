@@ -5,12 +5,12 @@ pub mod uploader;
 use chrono::Utc;
 use sqlx::PgPool;
 use std::{path::Path, time::Duration};
-use tcrs_core::s3::S3Config;
+pub use uploader::{BackupBackend, RcloneConfig};
 use uuid::Uuid;
 
 pub struct BackupConfig {
     pub database_url: String,
-    pub s3: S3Config,
+    pub backend: BackupBackend,
     pub pg_dump_bin: String,
     pub tmp_root: std::path::PathBuf,
     pub retry_base: Duration,
@@ -34,7 +34,7 @@ pub async fn run_backup_cycle_cancellable(
         started_at.format("%Y-%m-%dT%H-%M-%SZ"),
         &Uuid::new_v4().simple().to_string()[..8]
     );
-    let storage_uri = format!("s3://{}/backups/{backup_id}/", cfg.s3.bucket);
+    let storage_uri = cfg.backend.storage_uri(&backup_id);
     sqlx::query(
         "INSERT INTO backup_history(backup_id, started_at, status, storage_uri)
          VALUES($1, $2, 'RUNNING', $3)",
@@ -129,7 +129,8 @@ async fn execute_backup_inner(
     )
     .map_err(|e| format!("write manifest/checksums: {e}"))?;
 
-    let up = uploader::Uploader::new(cfg.s3.clone(), cfg.retry_base, cfg.max_attempts)?;
+    let up =
+        uploader::Uploader::from_backend(cfg.backend.clone(), cfg.retry_base, cfg.max_attempts)?;
     // 1. Upload immutable backup bundle artifacts first
     for rel in &snap.relative_files {
         let ct = if rel.ends_with(".json") {
