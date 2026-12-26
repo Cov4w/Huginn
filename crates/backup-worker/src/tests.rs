@@ -14,6 +14,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
+use tcrs_core::s3::S3Config;
 
 #[test]
 fn manifest_and_checksums_are_valid_and_deterministic() {
@@ -370,15 +371,17 @@ async fn postgres_consistent_snapshot_and_failure_history_tc007_tc019() {
 
     let cfg = BackupConfig {
         database_url: url,
-        s3: S3Config::new(
-            format!("http://{addr}"),
-            "huginn-ci".into(),
-            "auto".into(),
-            "AKIA".into(),
-            "SECRET".into(),
-            3600,
-        )
-        .unwrap(),
+        backend: BackupBackend::S3(
+            S3Config::new(
+                format!("http://{addr}"),
+                "huginn-ci".into(),
+                "auto".into(),
+                "AKIA".into(),
+                "SECRET".into(),
+                3600,
+            )
+            .unwrap(),
+        ),
         pg_dump_bin: std::env::var("PG_DUMP_BIN").unwrap_or_else(|_| "pg_dump".into()),
         tmp_root: std::env::temp_dir(),
         retry_base: Duration::from_millis(10),
@@ -496,4 +499,83 @@ async fn postgres_consistent_snapshot_and_failure_history_tc007_tc019() {
 
     srv.abort();
     alert_srv.abort();
+}
+
+#[test]
+fn rclone_config_validation_and_storage_uri() {
+    assert!(RcloneConfig::new("no-colon".into(), "rclone".into(), None).is_err());
+    assert!(RcloneConfig::new(":empty-remote".into(), "rclone".into(), None).is_err());
+    assert!(RcloneConfig::new("-flag:path".into(), "rclone".into(), None).is_err());
+    assert!(RcloneConfig::new("gdrive:../escape".into(), "rclone".into(), None).is_err());
+
+    let rc = RcloneConfig::new("gdrive:Huginn-Backups/".into(), "rclone".into(), None).unwrap();
+    assert_eq!(rc.remote, "gdrive:Huginn-Backups");
+    assert_eq!(
+        BackupBackend::Rclone(rc).storage_uri("b1"),
+        "rclone://gdrive:Huginn-Backups/backups/b1/"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rclone_uploader_retries_and_copies_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("huginn-rclone-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("manifest.json");
+    std::fs::write(&src, br#"{"ok":true}"#).unwrap();
+    let count_file = dir.join("attempts.txt");
+    let out_file = dir.join("copied.txt");
+    let script = dir.join("fake-rclone.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             n=0\n\
+             [ -f \"{count}\" ] && n=$(cat \"{count}\")\n\
+             n=$((n + 1))\n\
+             echo \"$n\" > \"{count}\"\n\
+             if [ \"$n\" -lt 2 ]; then echo 'transient error' >&2; exit 1; fi\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = \"--\" ]; then shift; break; fi\n\
+               shift\n\
+             done\n\
+             cp \"$1\" \"{out}\"\n\
+             echo \"$2\" > \"{dir}/dest.txt\"\n",
+            count = count_file.display(),
+            out = out_file.display(),
+            dir = dir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let rc = RcloneConfig::new(
+        "gdrive:Huginn-Backups".into(),
+        script.to_string_lossy().into_owned(),
+        None,
+    )
+    .unwrap();
+    let up =
+        uploader::Uploader::from_backend(BackupBackend::Rclone(rc), Duration::from_millis(10), 3)
+            .unwrap();
+    up.put_file("backups/b1/manifest.json", &src, "application/json")
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
+    assert_eq!(
+        std::fs::read_to_string(&out_file).unwrap(),
+        r#"{"ok":true}"#
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("dest.txt"))
+            .unwrap()
+            .trim(),
+        "gdrive:Huginn-Backups/backups/b1/manifest.json"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
