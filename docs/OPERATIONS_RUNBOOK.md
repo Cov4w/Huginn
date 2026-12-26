@@ -1,0 +1,94 @@
+# Huginn (TCRS) 운영 런북 (Operations Runbook)
+
+## 1. 초기 기동 및 프로젝트 부트스트랩
+
+```sh
+(umask 077; set -C; printf 'POSTGRES_PASSWORD=%s\nSERVER_PEPPER=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env)
+docker compose up -d --build
+curl -fsS http://127.0.0.1:18765/ready
+```
+
+첫 프로젝트 및 관리자 키 발급:
+
+```sh
+docker compose exec -T context-server tcrs-admin bootstrap project-tcrs-main alice Alice ADMIN
+```
+
+---
+
+## 2. API Key 관리 및 무중단 로테이션
+
+- **신규 키 발급** (선택 만료일):
+  ```sh
+  docker compose exec -T context-server tcrs-admin key issue project-tcrs-main alice laptop-2026 90
+  ```
+- **무중단 키 로테이션** (새 키 즉시 발급 + 기존 활성 키 24시간 overlap 상한 설정):
+  ```sh
+  docker compose exec -T context-server tcrs-admin key rotate project-tcrs-main alice laptop-2026-q2 90
+  ```
+- **키 즉시 폐기** (8자리 `key_prefix` 기준):
+  ```sh
+  docker compose exec -T context-server tcrs-admin key revoke project-tcrs-main <8char_prefix>
+  ```
+
+---
+
+## 3. 클라우드 백업 활성화 및 수동 백업
+
+`.env`에 `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`를 설정한 뒤 **`context-server`(Fallback Presigned URL 서명용)와 `backup-worker`를 함께 재생성**합니다:
+
+```sh
+docker compose --profile backup up -d --build context-server backup-worker
+```
+
+수동 1회 백업 실행:
+
+```sh
+docker compose --profile backup run --rm backup-worker --once
+```
+
+---
+
+## 4. 장애 복구 절차 (Disaster Recovery — 목표 RTO ≤ 30분)
+
+1. **구 서버 및 백업 워커 격리 (Fencing)**: 기존 `context-server`와 `backup-worker`를 모두 중지하여 중복 쓰기 및 백업 덮어쓰기를 차단합니다.
+   ```sh
+   docker compose --profile backup stop context-server backup-worker
+   ```
+2. **최신 백업 번들 전체 다운로드**: S3/R2에서 최신 `backups/<backup_id>/` 디렉터리 **전체**(`database.dump`, `manifest.json`, `checksum.sha256`, `projects/<project_id>/context.json` 하위 포함)를 로컬 복구 디렉터리로 재귀 다운로드합니다.
+3. **체크섬 검증 및 원자적 복원 (`scripts/restore.sh`)**:
+   - PostgreSQL은 Compose 내부 네트워크(`internal`)에만 있으므로, `pg_restore`와 `tcrs-admin`이 모두 접근 가능한 내부 복구 환경(예: 내부 네트워크에 연결된 일회성 컨테이너 또는 운영 호스트의 내부 DB 터널)에서 실행합니다.
+   ```sh
+   CONFIRM_OLD_SERVER_FENCED=yes \
+   CONFIRM_TARGET_DB_OVERWRITE=yes \
+   DATABASE_URL="postgres://huginn:${POSTGRES_PASSWORD}@postgres:5432/huginn" \
+   ./scripts/restore.sh /path/to/backup_dir
+   ```
+   - `restore.sh`는 64자리 SHA-256 검증 → `pg_restore --single-transaction` → `tcrs-admin recovery begin-all`(새 `server_epoch` 발급 + 전체 프로젝트 `RECONCILING` 전환)을 자동 수행합니다.
+4. **API Key 재발급 (`context-server` 중지 상태에서 일회성 `run` 사용)**:
+   - 정기 백업에는 `api_credentials`가 제외되므로, 중지된 컨테이너에 `exec`하지 않고 `docker compose run --rm --no-deps --entrypoint tcrs-admin context-server`로 관리자 및 팀원 키를 재발급합니다.
+   ```sh
+   docker compose run --rm --no-deps --entrypoint tcrs-admin context-server \
+     key issue project-tcrs-main alice recovery-admin
+   ```
+5. **서버 재기동 및 로컬 영수증 대조**:
+   - `docker compose start context-server` (`RECONCILING` 상태에서는 일반 `start_task`가 `503 PROJECT_RECONCILING`으로 차단됨).
+   - 팀원의 로컬 영수증(`~/.tcrs/receipts/`)에서 백업 이후 시작된 활성 작업을 관리자가 `POST /api/v1/projects/{slug}/admin/reconcile-task`로 재등록합니다.
+6. **서비스 정상화 및 백업 워커 재개**:
+   ```sh
+   docker compose exec -T context-server tcrs-admin recovery complete project-tcrs-main
+   docker compose --profile backup start backup-worker
+   ```
+
+---
+
+## 5. 도메인 구매 후 외부 공개 전 검증 체크리스트 (§21.2)
+
+1. 도메인 DNS(A/AAAA)가 `cova_linux` 443 포트에 도달하는지 확인(공인 IP/CGNAT 조건 포함).
+2. [deploy/Caddyfile.example](../deploy/Caddyfile.example)을 기반으로 Caddy TLS 1.3 리버스 프록시를 적용하고, 자동 인증서 발급·자동 갱신 및 만료 알림을 검증.
+3. 공개 경로 앞단에 WAF, IP 허용 목록 및 요청 제한을 필수로 적용.
+4. 외부 네트워크(Tailscale 비활성)에서 다음 항목 검증:
+   - `https://<domain>/mcp` 및 `https://<domain>/api/v1/projects/{slug}/context` 정상 인증·응답 (`200`)
+   - 미인증/폐기 키 요청 `401`, 타 프로젝트 요청 `403`
+   - `https://<domain>/health`, `/ready`, `/api/v1/projects/{slug}/admin/*` 외부 차단 (`403`)
+   - 관리 경로(SSH, `tcrs-admin`, 내부 `/ready`)는 Tailscale 내부망으로만 접근 가능함을 확인
