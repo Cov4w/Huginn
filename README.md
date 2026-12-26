@@ -12,7 +12,7 @@ docker compose up -d --build
 curl -fsS http://127.0.0.1:18765/ready
 ```
 
-PostgreSQL은 내부 네트워크에서만 접근할 수 있습니다. HTTP 포트는 호스트 루프백에만 게시합니다. `/health`는 프로세스 상태, `/ready`는 마이그레이션 후 DB 연결을 확인합니다. CI에서는 pepper 없이도 두 점검이 동작합니다. pepper가 없거나 32바이트 미만이면 보호된 요청은 503으로 거부하고 CLI도 키를 발급하지 않습니다.
+PostgreSQL은 내부 네트워크에서만 접근할 수 있습니다. HTTP 포트는 호스트 루프백에만 게시합니다. `/health`는 프로세스 상태, `/ready`는 마이그레이션 후 DB 연결과 `SERVER_PEPPER`(32바이트 이상) 설정을 함께 확인합니다. pepper가 없거나 32바이트 미만이면 `/ready`와 보호된 요청 모두 503으로 거부하고 CLI도 키를 발급하지 않습니다.
 
 ### 프로젝트와 첫 키
 
@@ -72,6 +72,9 @@ cargo run --offline --locked -p context-server --bin tcrs-admin -- bootstrap pro
 cargo run --offline --locked -p context-server
 ```
 
-Phase 1은 소규모 팀의 하드 충돌 검사만 지원합니다. 소프트 충돌 승인, 자동 STALE 전환, 멱등성 기록 정리, 요청 빈도 제한, 키 교체, 클라우드 백업과 복구는 포함하지 않습니다.
+## 운영 문서 및 Phase 1~4 현황
 
-[설계와 수용 기준](docs/TCRS_Architecture_Spec_v1.0.md) · [협업 규칙](AGENTS.md) · [브랜치와 리뷰](docs/GIT_BRANCH_STRATEGY.md)
+현재 Phase 0~3 구현과 PostgreSQL 17 CI 통합 테스트, Phase 4 운영·훅 템플릿까지 반영되어 있습니다. 실제 Claude Code·Codex CLI 바이너리 연동 테스트, 도메인 구매·Caddy TLS 적용 및 §21.2 외부 접속 검증은 도메인 확보 후 진행합니다.
+
+- [설계 명세서 v1.0](docs/TCRS_Architecture_Spec_v1.0.md) · [협업 규칙 (AGENTS.md)](AGENTS.md) · [브랜치 전략](docs/GIT_BRANCH_STRATEGY.md)
+- [운영 런북](docs/OPERATIONS_RUNBOOK.md) · [MCP/Hook 설정 템플릿](docs/HOOK_TEMPLATES.md) · [환경변수 예시](.env.example) · [Caddy 리버스 프록시 템플릿](deploy/Caddyfile.example)

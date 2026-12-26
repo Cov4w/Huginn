@@ -1255,3 +1255,209 @@ async fn postgres_recovery_reconcile_and_fallback_tc014_tc015() {
     assert_eq!(st, 409, "{stale_replay}");
     assert_eq!(stale_replay["error"]["code"], "SERVER_EPOCH_MISMATCH");
 }
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database via DATABASE_URL"]
+async fn postgres_heterogeneous_mcp_rest_interop_tc017() {
+    let db = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    MIGRATIONS.run(&db).await.unwrap();
+    let secret = Uuid::new_v4().to_string();
+    let slug = format!("interop-{secret}");
+    let claude_key = bootstrap(
+        &db,
+        &secret,
+        &slug,
+        &format!("claude-{secret}"),
+        "Alice (Claude)".into(),
+        "MEMBER",
+    )
+    .await
+    .unwrap();
+    let codex_key = bootstrap(
+        &db,
+        &secret,
+        &slug,
+        &format!("codex-{secret}"),
+        "Bob (Codex)".into(),
+        "MEMBER",
+    )
+    .await
+    .unwrap();
+    let app = app_with_limiter(
+        db.clone(),
+        Some(secret),
+        HashSet::new(),
+        RateLimiter::with_bursts(100.0, 100.0),
+    );
+    let base = format!("/api/v1/projects/{slug}");
+
+    // AC-INTEROP-01: Claude Code & Codex CLI race concurrently over /mcp on overlapping paths
+    let (res_claude, res_codex) = tokio::join!(
+        tool(
+            &app,
+            &claude_key,
+            "start_task",
+            json!({
+                "idempotency_key": "interop-race-claude-1",
+                "feature_key": "auth-login",
+                "feature_title": "Claude Login API",
+                "agent_client": "claude-code",
+                "agent_model": "claude-sonnet",
+                "scope": [{"type": "PATH", "path": "backend/auth"}]
+            })
+        ),
+        tool(
+            &app,
+            &codex_key,
+            "start_task",
+            json!({
+                "idempotency_key": "interop-race-codex-1",
+                "feature_key": "auth-service",
+                "feature_title": "Codex Auth Service",
+                "agent_client": "codex-cli",
+                "agent_model": "gpt-6.3-astra",
+                "scope": [{"type": "PATH", "path": "backend/auth/service.rs"}]
+            })
+        )
+    );
+    let claude_won = res_claude["status"] == "IN_PROGRESS";
+    let codex_won = res_codex["status"] == "IN_PROGRESS";
+    assert_ne!(
+        claude_won, codex_won,
+        "exactly one CLI must win: claude={res_claude}, codex={res_codex}"
+    );
+    let (winner_key, loser_key, winner_res, winner_idem, winner_payload) = if claude_won {
+        assert_eq!(res_codex["error"]["code"], "SCOPE_OVERLAP");
+        (
+            &claude_key,
+            &codex_key,
+            res_claude,
+            "interop-race-claude-1",
+            json!({
+                "feature_key": "auth-login",
+                "feature_title": "Claude Login API",
+                "agent_client": "claude-code",
+                "agent_model": "claude-sonnet",
+                "scope": [{"type": "PATH", "path": "backend/auth"}]
+            }),
+        )
+    } else {
+        assert_eq!(res_claude["error"]["code"], "SCOPE_OVERLAP");
+        (
+            &codex_key,
+            &claude_key,
+            res_codex,
+            "interop-race-codex-1",
+            json!({
+                "feature_key": "auth-service",
+                "feature_title": "Codex Auth Service",
+                "agent_client": "codex-cli",
+                "agent_model": "gpt-6.3-astra",
+                "scope": [{"type": "PATH", "path": "backend/auth/service.rs"}]
+            }),
+        )
+    };
+
+    // AC-INTEROP-02 & AC-INTEROP-06: Replaying the MCP start_task over REST returns the exact same receipt
+    let (rest_st, rest_replay) = http(
+        &app,
+        "POST",
+        &format!("{base}/tasks/start"),
+        winner_key,
+        winner_idem,
+        winner_payload,
+    )
+    .await;
+    assert_eq!(rest_st, 201);
+    assert_eq!(rest_replay, winner_res);
+
+    // AC-INTEROP-03: Loser CLI sees winner's active task via get_context, and sees it in completed_tasks after finish
+    let ctx = tool(&app, loser_key, "get_context", json!({})).await;
+    assert_eq!(ctx["active_tasks"].as_array().unwrap().len(), 1);
+    let task_id = winner_res["task_id"].as_str().unwrap();
+    assert_eq!(ctx["active_tasks"][0]["task_id"], task_id);
+    let epoch = winner_res["server_epoch"].as_str().unwrap();
+
+    // Complete with SELF_REPORTED (no commit_hash), verify pr_merged == false
+    let completed = tool(
+        &app,
+        winner_key,
+        "complete_task",
+        json!({
+            "idempotency_key": "interop-complete-1",
+            "task_id": task_id,
+            "expected_version": 1,
+            "server_epoch": epoch,
+            "summary": "Implemented auth module"
+        }),
+    )
+    .await;
+    assert_eq!(completed["status"], "COMPLETED");
+    assert_eq!(completed["verification_level"], "SELF_REPORTED");
+    assert_eq!(completed["pr_merged"], false);
+    let after_complete = tool(&app, loser_key, "get_context", json!({})).await;
+    assert_eq!(after_complete["active_tasks"], json!([]));
+    assert_eq!(after_complete["completed_tasks"][0]["task_id"], task_id);
+
+    // AC-INTEROP-04 & AC-INTEROP-06: Transition loser's task to STALE (scoped to this project only,
+    // without touching other parallel CI tests) and verify MCP & REST both reject overlapping scope identically
+    let next_task = tool(
+        &app,
+        loser_key,
+        "start_task",
+        json!({
+            "idempotency_key": "interop-next-1",
+            "feature_key": "auth-followup",
+            "feature_title": "Followup",
+            "agent_client": "codex-cli",
+            "scope": [{"type": "PATH", "path": "backend/auth/service.rs"}]
+        }),
+    )
+    .await;
+    assert_eq!(next_task["status"], "IN_PROGRESS");
+    let next_id = next_task["task_id"].as_str().unwrap();
+    sqlx::query(
+        "UPDATE tasks SET status='STALE', version=version+1
+         WHERE project_id=(SELECT id FROM projects WHERE slug=$1) AND display_id=$2",
+    )
+    .bind(&slug)
+    .bind(next_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let stale_detail = tool(&app, loser_key, "get_task", json!({"task_id": next_id})).await;
+    assert_eq!(stale_detail["status"], "STALE");
+
+    let blocked_mcp = tool(
+        &app,
+        winner_key,
+        "start_task",
+        json!({
+            "idempotency_key": "interop-stale-block-1",
+            "feature_key": "auth-conflict",
+            "feature_title": "Should Block",
+            "agent_client": "claude-code",
+            "scope": [{"type": "PATH", "path": "backend/auth"}]
+        }),
+    )
+    .await;
+    let (rest_block_st, blocked_rest) = http(
+        &app,
+        "POST",
+        &format!("{base}/tasks/start"),
+        winner_key,
+        "interop-stale-block-2",
+        json!({
+            "feature_key": "auth-conflict",
+            "feature_title": "Should Block",
+            "agent_client": "claude-code",
+            "scope": [{"type": "PATH", "path": "backend/auth"}]
+        }),
+    )
+    .await;
+    assert_eq!(rest_block_st, 409);
+    assert_eq!(blocked_mcp["error"]["code"], "SCOPE_OVERLAP");
+    assert_eq!(blocked_rest["error"]["code"], "SCOPE_OVERLAP");
+}
