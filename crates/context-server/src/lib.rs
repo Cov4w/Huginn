@@ -20,6 +20,8 @@ use tracing::{
 };
 use uuid::Uuid;
 
+pub mod oauth;
+
 pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
 pub fn max_connections() -> u32 {
@@ -365,6 +367,77 @@ pub async fn issue_key(
     .bind(expires_days)
     .execute(db)
     .await?;
+    Ok(raw)
+}
+
+/// Auto-provisions a GitHub-authenticated member into `slug` (preserving ADMIN if already assigned)
+/// and issues a time-limited `tcrs_live_` Bearer token backed by `api_credentials`.
+pub async fn provision_oauth_token(
+    db: &PgPool,
+    pepper: &str,
+    slug: &str,
+    external: &str,
+    mut display_name: String,
+    expires_days: i32,
+) -> Result<String> {
+    clean(&mut display_name, 80)?;
+    if !(3..=64).contains(&slug.len())
+        || slug.starts_with('-')
+        || slug.ends_with('-')
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || external.trim().is_empty()
+        || external.chars().count() > 64
+        || external.chars().any(char::is_control)
+        || pepper.trim().len() < 32
+        || !(1..=365).contains(&expires_days)
+    {
+        return Err(error(400, "INVALID_INPUT"));
+    }
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "INSERT INTO projects(slug,name,server_epoch) VALUES($1,$1,$2) ON CONFLICT(slug) DO NOTHING",
+    )
+    .bind(slug)
+    .bind(format!("ep_{}", Uuid::new_v4()))
+    .execute(&mut *tx)
+    .await?;
+    let project: Uuid =
+        sqlx::query_scalar("SELECT id FROM projects WHERE slug=$1 FOR NO KEY UPDATE")
+            .bind(slug)
+            .fetch_one(&mut *tx)
+            .await?;
+    let member: Uuid = sqlx::query_scalar(
+        "INSERT INTO members(external_key,display_name) VALUES($1,$2)
+         ON CONFLICT(external_key) DO UPDATE SET display_name = EXCLUDED.display_name
+         RETURNING id",
+    )
+    .bind(external)
+    .bind(&display_name)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO project_members(project_id,member_id,role) VALUES($1,$2,'MEMBER')
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(project)
+    .bind(member)
+    .execute(&mut *tx)
+    .await?;
+    let (prefix, raw) = generate_raw_key();
+    sqlx::query(
+        "INSERT INTO api_credentials(project_id,member_id,label,key_prefix,key_hmac,expires_at)
+         VALUES($1,$2,'github-oauth',$3,$4,NOW() + make_interval(days => $5))",
+    )
+    .bind(project)
+    .bind(member)
+    .bind(prefix)
+    .bind(digest(pepper, &raw))
+    .bind(expires_days)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(raw)
 }
 
