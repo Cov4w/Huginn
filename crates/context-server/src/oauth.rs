@@ -4,7 +4,7 @@ use axum::{
     body::Bytes,
     extract::{Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Redirect, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -180,6 +180,7 @@ pub fn router(db: PgPool, pepper: Arc<str>, cfg: Arc<OAuthConfig>) -> Router {
         )
         .route("/oauth/register", post(register_client))
         .route("/oauth/authorize", get(authorize))
+        .route("/oauth/authorize/confirm", post(authorize_confirm))
         .route("/oauth/github/callback", get(github_callback))
         .route("/oauth/token", post(exchange_token))
         .with_state(state)
@@ -249,6 +250,14 @@ pub fn verify_pkce_s256(code_verifier: &str, expected_challenge: &str) -> bool {
     }
     let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
     computed == expected_challenge
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn oauth_error(status: StatusCode, code: &str, desc: &str) -> Response {
@@ -403,8 +412,8 @@ async fn authorize(State(st): State<OAuthState>, Query(q): Query<AuthorizeQuery>
             "PKCE S256 code_challenge is required",
         );
     }
-    let Ok(Some(uris)): Result<Option<Vec<String>>, _> =
-        sqlx::query_scalar("SELECT redirect_uris FROM oauth_clients WHERE client_id = $1")
+    let Ok(Some((client_name, uris))): Result<Option<(String, Vec<String>)>, _> =
+        sqlx::query_as("SELECT client_name, redirect_uris FROM oauth_clients WHERE client_id = $1")
             .bind(&q.client_id)
             .fetch_optional(&st.db)
             .await
@@ -444,6 +453,77 @@ async fn authorize(State(st): State<OAuthState>, Query(q): Query<AuthorizeQuery>
         );
     }
 
+    let secure = if st.cfg.public_base_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{STATE_COOKIE}={internal_state}; HttpOnly; SameSite=Lax; Path=/oauth; Max-Age=600{secure}"
+    );
+    let body = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Authorize Huginn MCP</title></head>\
+         <body style=\"font-family:system-ui,sans-serif;max-width:480px;margin:48px auto;padding:0 16px\">\
+         <h2>Authorize MCP Client</h2>\
+         <p><strong>Client:</strong> {client}</p>\
+         <p><strong>Project:</strong> {project}</p>\
+         <p><strong>Callback:</strong> <code>{redirect}</code></p>\
+         <form method=\"POST\" action=\"/oauth/authorize/confirm\">\
+         <input type=\"hidden\" name=\"state\" value=\"{state}\">\
+         <button type=\"submit\" style=\"padding:10px 18px;font-size:15px;cursor:pointer\">Continue with GitHub</button>\
+         </form></body></html>",
+        client = html_escape(&client_name),
+        project = html_escape(&st.cfg.default_project),
+        redirect = html_escape(&q.redirect_uri),
+        state = html_escape(&internal_state),
+    );
+    let mut resp = (StatusCode::OK, Html(body)).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn authorize_confirm(
+    State(st): State<OAuthState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if body.len() > 4096 {
+        return oauth_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request",
+            "body too large",
+        );
+    }
+    let Some(internal_state) = url::form_urlencoded::parse(&body)
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned())
+    else {
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "missing state");
+    };
+    if extract_cookie(&headers, STATE_COOKIE) != Some(internal_state.as_str()) {
+        return oauth_error(
+            StatusCode::FORBIDDEN,
+            "access_denied",
+            "oauth browser session state mismatch",
+        );
+    }
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM oauth_auth_requests WHERE state = $1 AND auth_code IS NULL AND NOT consumed AND expires_at > NOW())",
+    )
+    .bind(&internal_state)
+    .fetch_one(&st.db)
+    .await
+    .unwrap_or(false);
+    if !exists {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "oauth state expired or invalid",
+        );
+    }
+
     let scope = if st.cfg.allowed_repo.is_some() {
         "read:user repo"
     } else {
@@ -466,19 +546,7 @@ async fn authorize(State(st): State<OAuthState>, Query(q): Query<AuthorizeQuery>
         .append_pair("redirect_uri", &callback_uri)
         .append_pair("scope", scope)
         .append_pair("state", &internal_state);
-    let secure = if st.cfg.public_base_url.starts_with("https://") {
-        "; Secure"
-    } else {
-        ""
-    };
-    let cookie = format!(
-        "{STATE_COOKIE}={internal_state}; HttpOnly; SameSite=Lax; Path=/oauth/github/callback; Max-Age=600{secure}"
-    );
-    let mut resp = Redirect::temporary(gh_url.as_str()).into_response();
-    if let Ok(hv) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, hv);
-    }
-    resp
+    Redirect::to(gh_url.as_str()).into_response()
 }
 
 #[derive(Deserialize)]
@@ -645,8 +713,10 @@ async fn github_callback(
         );
     }
 
-    // Verify authorization: explicit allowlist OR collaborator write/maintain/admin permission on GITHUB_ALLOWED_REPO
-    let mut authorized = st.cfg.allowed_users.contains(&login_lower);
+    // Verify authorization: explicit allowlist (numeric GitHub ID or login) OR collaborator write/maintain/admin permission on GITHUB_ALLOWED_REPO
+    let id_str = gh_user.id.to_string();
+    let mut authorized =
+        st.cfg.allowed_users.contains(&id_str) || st.cfg.allowed_users.contains(&login_lower);
     if !authorized && let Some(repo) = st.cfg.allowed_repo.as_deref() {
         let repo_url = format!("{}/repos/{repo}", st.cfg.github_api_base);
         if let Ok(repo_resp) = st
@@ -737,6 +807,7 @@ struct TokenRequest {
     code_verifier: String,
     redirect_uri: String,
     client_id: String,
+    resource: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -800,6 +871,7 @@ async fn exchange_token(State(st): State<OAuthState>, headers: HeaderMap, body: 
             code_verifier,
             redirect_uri,
             client_id,
+            resource: pairs.get("resource").cloned(),
         }
     };
 
@@ -808,6 +880,16 @@ async fn exchange_token(State(st): State<OAuthState>, headers: HeaderMap, body: 
             StatusCode::BAD_REQUEST,
             "unsupported_grant_type",
             "only authorization_code is supported",
+        );
+    }
+    let expected_resource = format!("{}/mcp", st.cfg.public_base_url);
+    if let Some(res) = req.resource.as_deref()
+        && res.trim_end_matches('/') != expected_resource
+    {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_target",
+            "resource does not match this MCP server",
         );
     }
 

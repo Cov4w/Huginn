@@ -1639,7 +1639,7 @@ async fn postgres_github_oauth_flow() {
         .unwrap();
     assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
 
-    // 4b. Unauthorized GitHub user (even with public-repo 200 OK & push=false) is blocked with 403
+    // 4b. Consent page -> confirm -> Unauthorized GitHub user (even with public-repo 200 OK & push=false) is blocked with 403
     let r1 = app
         .clone()
         .oneshot(
@@ -1650,7 +1650,7 @@ async fn postgres_github_oauth_flow() {
         )
         .await
         .unwrap();
-    assert_eq!(r1.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(r1.status(), StatusCode::OK);
     let cookie1 = r1
         .headers()
         .get("set-cookie")
@@ -1661,13 +1661,21 @@ async fn postgres_github_oauth_flow() {
         .next()
         .unwrap()
         .to_owned();
-    let loc1 = url::Url::parse(r1.headers().get("location").unwrap().to_str().unwrap()).unwrap();
-    let st1 = loc1
-        .query_pairs()
-        .find(|(k, _)| k == "state")
-        .unwrap()
-        .1
-        .into_owned();
+    let st1 = cookie1.split_once('=').unwrap().1.to_owned();
+    let c1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/authorize/confirm")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("cookie", &cookie1)
+                .body(Body::from(format!("state={st1}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(c1.status(), StatusCode::SEE_OTHER);
     // Missing browser cookie -> 403 CSRF protection
     let cb_no_cookie = app
         .clone()
@@ -1698,7 +1706,7 @@ async fn postgres_github_oauth_flow() {
         .unwrap();
     assert_eq!(cb_denied.status(), StatusCode::FORBIDDEN);
 
-    // 5. Authorized GitHub collaborator receives one-time code -> concurrent PKCE exchange -> live API access
+    // 5. Authorized GitHub collaborator -> consent -> confirm -> concurrent PKCE exchange -> live API access
     let r2 = app
         .clone()
         .oneshot(
@@ -1709,6 +1717,7 @@ async fn postgres_github_oauth_flow() {
         )
         .await
         .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
     let cookie2 = r2
         .headers()
         .get("set-cookie")
@@ -1719,13 +1728,21 @@ async fn postgres_github_oauth_flow() {
         .next()
         .unwrap()
         .to_owned();
-    let loc2 = url::Url::parse(r2.headers().get("location").unwrap().to_str().unwrap()).unwrap();
-    let st2 = loc2
-        .query_pairs()
-        .find(|(k, _)| k == "state")
-        .unwrap()
-        .1
-        .into_owned();
+    let st2 = cookie2.split_once('=').unwrap().1.to_owned();
+    let c2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/authorize/confirm")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("cookie", &cookie2)
+                .body(Body::from(format!("state={st2}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(c2.status(), StatusCode::SEE_OTHER);
     let cb_ok = app
         .clone()
         .oneshot(
@@ -1752,6 +1769,23 @@ async fn postgres_github_oauth_flow() {
         cli_cb.query_pairs().find(|(k, _)| k == "state").unwrap().1,
         "cli-state-1"
     );
+
+    // Wrong resource on /oauth/token rejected
+    let bad_tok_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "grant_type=authorization_code&code={huginn_code}&code_verifier={verifier}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&client_id={client_id}&resource=https%3A%2F%2Fevil.example%2Fmcp"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_tok_res.status(), StatusCode::BAD_REQUEST);
 
     // Wrong PKCE verifier rejected
     let bad_tok = app

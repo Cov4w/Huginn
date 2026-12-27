@@ -253,6 +253,7 @@ pub async fn bootstrap(
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         || external.trim().is_empty()
+        || external.starts_with("gh:")
         || external.chars().count() > 64
         || external.chars().any(char::is_control)
         || pepper.trim().len() < 32
