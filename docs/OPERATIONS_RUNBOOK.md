@@ -93,13 +93,29 @@ docker compose --profile backup run --rm backup-worker --once --backend rclone -
 
 ---
 
-## 5. 도메인 구매 후 외부 공개 전 검증 체크리스트 (§21.2)
+## 5. 외부 공개 및 HTTPS 구성 (§21.2)
 
-1. 도메인 DNS(A/AAAA)가 `cova_linux` 443 포트에 도달하는지 확인(공인 IP/CGNAT 조건 포함).
-2. [deploy/Caddyfile.example](../deploy/Caddyfile.example)을 기반으로 Caddy TLS 1.3 리버스 프록시를 적용하고, 자동 인증서 발급·자동 갱신 및 만료 알림을 검증.
-3. 공개 경로 앞단에 WAF, IP 허용 목록 및 요청 제한을 필수로 적용.
-4. 외부 네트워크(Tailscale 비활성)에서 다음 항목 검증:
+### 5.1 Cloudflare Tunnel + WAF 구성 (공인 IP·포트포워딩 불필요, 권장)
+
+1. Cloudflare Zero Trust → **Networks → Tunnels**에서 `cloudflared` 서비스를 호스트에 설치하고 Public Hostname을 연결합니다:
+   - Hostname: `huginn.<your-domain>` → Service URL: `http://127.0.0.1:18765` (`HTTP Host Header: localhost`)
+2. **Security → Security rules (WAF)**에 필수 규칙 2개를 배포합니다:
+   - **Custom rule (Block)**: `(http.host eq "huginn.<your-domain>") and (http.request.uri.path eq "/health" or http.request.uri.path eq "/ready" or http.request.uri.path contains "/admin/")`
+   - **Rate limiting rule (Block)**: `(http.host eq "huginn.<your-domain>")`, IP당 10초 30회 초과 시 차단 (미인증 요청 DB 풀 고갈 방어)
+
+### 5.2 GitHub OAuth 2.1 설정 (선택)
+
+1. GitHub **Settings → Developer settings → OAuth Apps → New OAuth App** 생성:
+   - Homepage URL: `https://huginn.<your-domain>`
+   - Authorization callback URL: `https://huginn.<your-domain>/oauth/github/callback`
+2. `.env`에 `HUGINN_PUBLIC_URL`, `HUGINN_OAUTH_DEFAULT_PROJECT`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`과 접근 게이트(`GITHUB_ALLOWED_REPO=<owner>/<repo>` 또는 `GITHUB_ALLOWED_USERS`)를 추가한 뒤 `docker compose up -d --force-recreate context-server`로 반영합니다.
+3. 접근 게이트(`GITHUB_ALLOWED_REPO` / `GITHUB_ALLOWED_USERS`)가 모두 비어 있으면 OAuth는 자동으로 비활성화(fail-closed)됩니다.
+
+### 5.3 직접 리버스 프록시(Caddy) 및 외부 공개 검증 체크리스트
+
+1. 직접 443 포트를 공개하는 경우 [deploy/Caddyfile.example](../deploy/Caddyfile.example)을 기반으로 Caddy TLS 1.3 리버스 프록시를 적용하고 앞단에 WAF·IP 제한을 필수로 구성합니다.
+2. 외부 네트워크(Tailscale 비활성)에서 다음 항목을 검증합니다:
    - `https://<domain>/mcp` 및 `https://<domain>/api/v1/projects/{slug}/context` 정상 인증·응답 (`200`)
-   - 미인증/폐기 키 요청 `401`, 타 프로젝트 요청 `403`
+   - 미인증/폐기 키 요청 `401` (OAuth 활성 시 `WWW-Authenticate` 헤더 포함), 타 프로젝트 요청 `403`
    - `https://<domain>/health`, `/ready`, `/api/v1/projects/{slug}/admin/*` 외부 차단 (`403`)
-   - 관리 경로(SSH, `tcrs-admin`, 내부 `/ready`)는 Tailscale 내부망으로만 접근 가능함을 확인
+   - 관리 경로(SSH, `tcrs-admin`, 내부 `/ready`)는 Tailscale 등 내부망으로만 접근 가능함을 확인

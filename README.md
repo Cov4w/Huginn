@@ -1,6 +1,6 @@
 # Huginn
 
-Huginn은 같은 저장소에서 작업하는 팀이 개발 범위를 예약하고 진행 상황을 공유하는 서버입니다. Phase 1에서는 Axum REST와 rmcp Streamable HTTP가 같은 PostgreSQL 서비스와 권한 검사를 사용합니다. 서버를 다시 시작해도 예약과 응답 영수증은 유지됩니다.
+Huginn은 같은 저장소에서 작업하는 팀이 개발 범위를 예약하고 진행 상황을 공유하는 경량 협업 미들웨어 서버입니다. Axum REST와 rmcp Streamable HTTP가 같은 PostgreSQL 17 서비스와 권한 검사를 사용하며, MCP `initialize` 응답의 `instructions`로 핵심 협업 규칙을 중앙 제공합니다. 서버를 다시 시작해도 예약과 응답 영수증은 유지됩니다.
 
 ## 처음 실행하기
 
@@ -14,9 +14,15 @@ curl -fsS http://127.0.0.1:18765/ready
 
 PostgreSQL은 내부 네트워크에서만 접근할 수 있습니다. HTTP 포트는 호스트 루프백에만 게시합니다. `/health`는 프로세스 상태, `/ready`는 마이그레이션 후 DB 연결과 `SERVER_PEPPER`(32바이트 이상) 설정을 함께 확인합니다. pepper가 없거나 32바이트 미만이면 `/ready`와 보호된 요청 모두 503으로 거부하고 CLI도 키를 발급하지 않습니다.
 
-### 프로젝트와 첫 키
+### 인증 방식 선택: 수동 API Key 또는 GitHub OAuth 2.1
 
-`tcrs-admin bootstrap PROJECT_SLUG MEMBER_KEY DISPLAY_NAME ROLE`은 프로젝트와 전역 멤버가 없으면 생성하고 해당 멤버십과 키를 한 트랜잭션으로 등록합니다. 프로젝트 이름은 slug를 사용합니다. 같은 멤버를 다른 프로젝트에 추가할 때는 동일한 이름을 사용하세요. 기존 멤버십은 재실행 시 오류로 종료하며 역할이나 키를 변경하지 않습니다.
+1. **GitHub OAuth 2.1 (권장 — URL 1개로 팀원 자동 등록)**
+   - `.env`에 `HUGINN_PUBLIC_URL`, `HUGINN_OAUTH_DEFAULT_PROJECT`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, 그리고 접근 게이트(`GITHUB_ALLOWED_REPO=<owner>/<repo>` 또는 `GITHUB_ALLOWED_USERS`)를 설정하면 MCP OAuth 2.1(`/.well-known/oauth-protected-resource`, `PKCE S256`)이 활성화됩니다.
+   - 팀원은 MCP 클라이언트에 `https://<your-domain>/mcp` URL만 등록하고 브라우저에서 동의 화면 → GitHub 로그인을 마치면, 저장소 쓰기 권한(`push`/`maintain`/`admin`) 검증 후 불변 GitHub ID(`gh:<id>`)로 자동 가입되고 30일 `tcrs_live_` 토큰이 발급됩니다.
+
+2. **수동 API Key 발급 (`tcrs-admin bootstrap`)**
+
+`tcrs-admin bootstrap PROJECT_SLUG MEMBER_KEY DISPLAY_NAME ROLE`은 프로젝트와 전역 멤버가 없으면 생성하고 해당 멤버십과 키를 한 트랜잭션으로 등록합니다. 프로젝트 이름은 slug를 사용합니다. 같은 멤버를 다른 프로젝트에 추가할 때는 동일한 이름을 사용하세요. 기존 멤버십은 재실행 시 오류로 종료하며 역할이나 키를 변경하지 않습니다. (수동 `MEMBER_KEY`는 OAuth 예약 접두사 `gh:`를 사용할 수 없습니다.)
 
 ```sh
 TCRS_API_KEY="$(docker compose exec -T context-server tcrs-admin bootstrap project-tcrs-main alice Alice ADMIN)"
@@ -72,9 +78,9 @@ cargo run --offline --locked -p context-server --bin tcrs-admin -- bootstrap pro
 cargo run --offline --locked -p context-server
 ```
 
-## 운영 문서 및 Phase 1~4 현황
+## 운영 문서 및 구현 현황
 
-현재 Phase 0~3 구현과 PostgreSQL 17 CI 통합 테스트, Phase 4 운영·훅 템플릿까지 반영되어 있습니다. 실제 Claude Code·Codex CLI 바이너리 연동 테스트, 도메인 구매·Caddy TLS 적용 및 §21.2 외부 접속 검증은 도메인 확보 후 진행합니다.
+Phase 0~4 전체(원자적 작업 예약·충돌 검사·STALE/Soft Conflict·키 수명주기·Rate Limit·독립 `backup-worker` S3/R2 및 `rclone` 백엔드 선택·읽기 전용 Fallback·복구 대조·MCP OAuth 2.1 GitHub 로그인·CI 통합 테스트)가 구현·검증되어 있습니다.
 
 - [설계 명세서 v1.0](docs/TCRS_Architecture_Spec_v1.0.md) · [협업 규칙 (AGENTS.md)](AGENTS.md) · [브랜치 전략](docs/GIT_BRANCH_STRATEGY.md)
 - [운영 런북](docs/OPERATIONS_RUNBOOK.md) · [MCP/Hook 설정 템플릿](docs/HOOK_TEMPLATES.md) · [환경변수 예시](.env.example) · [Caddy 리버스 프록시 템플릿](deploy/Caddyfile.example)
