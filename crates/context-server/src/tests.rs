@@ -1461,3 +1461,413 @@ async fn postgres_heterogeneous_mcp_rest_interop_tc017() {
     assert_eq!(blocked_mcp["error"]["code"], "SCOPE_OVERLAP");
     assert_eq!(blocked_rest["error"]["code"], "SCOPE_OVERLAP");
 }
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database via DATABASE_URL"]
+async fn postgres_github_oauth_flow() {
+    use axum::body::{Body, to_bytes};
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    let db = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    MIGRATIONS.run(&db).await.unwrap();
+    let slug = format!("oauth-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let secret = "0123456789abcdef0123456789abcdef".to_owned();
+
+    // Mock GitHub OAuth + REST API server
+    let gh_app = Router::new()
+        .route(
+            "/login/oauth/access_token",
+            post(|body: String| async move {
+                let pairs: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                let tok = match pairs.get("code").map(String::as_str) {
+                    Some("gh-code-allowed") => "gho_allowed",
+                    Some("gh-code-denied") => "gho_denied",
+                    _ => "",
+                };
+                Json(json!({ "access_token": tok }))
+            }),
+        )
+        .route(
+            "/user",
+            get(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == "Bearer gho_allowed" {
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "id": 4242, "login": "teammate-gh", "name": "Team Mate" })),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "id": 9999, "login": "outsider-gh", "name": "Outsider" })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/repos/org/private-repo",
+            get(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == "Bearer gho_allowed" {
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "permissions": { "push": true, "pull": true } })),
+                    )
+                } else {
+                    // Simulate public repo returning 200 OK without push permission -> must still be denied!
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "permissions": { "push": false, "pull": true } })),
+                    )
+                }
+            }),
+        );
+    let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gh_addr = gh_listener.local_addr().unwrap();
+    let gh_srv = tokio::spawn(async move {
+        let _ = axum::serve(gh_listener, gh_app).await;
+    });
+
+    let cfg = Arc::new(OAuthConfig {
+        public_base_url: "https://huginn.test".into(),
+        github_client_id: "gh_cid".into(),
+        github_client_secret: "gh_csec".into(),
+        default_project: slug.clone(),
+        allowed_repo: Some("org/private-repo".into()),
+        allowed_users: HashSet::new(),
+        github_oauth_base: format!("http://{gh_addr}"),
+        github_api_base: format!("http://{gh_addr}"),
+    });
+    let app = app_with_oauth(
+        db,
+        Some(secret),
+        HashSet::new(),
+        RateLimiter::new(),
+        None,
+        Some(cfg),
+    );
+
+    // 1. Unauthenticated /mcp returns 401 with WWW-Authenticate resource_metadata
+    let res_401 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_401.status(), StatusCode::UNAUTHORIZED);
+    let www = res_401
+        .headers()
+        .get("www-authenticate")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(www.contains("https://huginn.test/.well-known/oauth-protected-resource"));
+
+    // 2. Metadata discovery endpoints
+    let res_prm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/.well-known/oauth-protected-resource")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_prm.status(), StatusCode::OK);
+
+    // 3. Dynamic Client Registration (RFC 7591)
+    let res_reg = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/register")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "client_name": "test-cli",
+                        "redirect_uris": ["http://127.0.0.1:9999/cb"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_reg.status(), StatusCode::CREATED);
+    let reg_json: Value =
+        serde_json::from_slice(&to_bytes(res_reg.into_body(), 16384).await.unwrap()).unwrap();
+    let client_id = reg_json["client_id"].as_str().unwrap().to_owned();
+
+    // Helper to initiate /oauth/authorize and extract GitHub state
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-extra";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let auth_uri = format!(
+        "/oauth/authorize?client_id={client_id}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&response_type=code&code_challenge={challenge}&code_challenge_method=S256&state=cli-state-1"
+    );
+
+    // 4a. Wrong resource parameter is rejected
+    let bad_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "{auth_uri}&resource=https%3A%2F%2Fevil.example%2Fmcp"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+
+    // 4b. Consent page -> confirm -> Unauthorized GitHub user (even with public-repo 200 OK & push=false) is blocked with 403
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&auth_uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let cookie1 = r1
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let st1 = cookie1.split_once('=').unwrap().1.to_owned();
+    let c1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/authorize/confirm")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("cookie", &cookie1)
+                .body(Body::from(format!("state={st1}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(c1.status(), StatusCode::SEE_OTHER);
+    // Missing browser cookie -> 403 CSRF protection
+    let cb_no_cookie = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/oauth/github/callback?code=gh-code-allowed&state={st1}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_no_cookie.status(), StatusCode::FORBIDDEN);
+    // With cookie but push=false -> 403
+    let cb_denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/oauth/github/callback?code=gh-code-denied&state={st1}"
+                ))
+                .header("cookie", &cookie1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_denied.status(), StatusCode::FORBIDDEN);
+
+    // 5. Authorized GitHub collaborator -> consent -> confirm -> concurrent PKCE exchange -> live API access
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&auth_uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let cookie2 = r2
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let st2 = cookie2.split_once('=').unwrap().1.to_owned();
+    let c2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/authorize/confirm")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("cookie", &cookie2)
+                .body(Body::from(format!("state={st2}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(c2.status(), StatusCode::SEE_OTHER);
+    let cb_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/oauth/github/callback?code=gh-code-allowed&state={st2}"
+                ))
+                .header("cookie", &cookie2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_ok.status(), StatusCode::TEMPORARY_REDIRECT);
+    let cli_cb =
+        url::Url::parse(cb_ok.headers().get("location").unwrap().to_str().unwrap()).unwrap();
+    let huginn_code = cli_cb
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    assert_eq!(
+        cli_cb.query_pairs().find(|(k, _)| k == "state").unwrap().1,
+        "cli-state-1"
+    );
+
+    // Wrong resource on /oauth/token rejected
+    let bad_tok_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "grant_type=authorization_code&code={huginn_code}&code_verifier={verifier}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&client_id={client_id}&resource=https%3A%2F%2Fevil.example%2Fmcp"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_tok_res.status(), StatusCode::BAD_REQUEST);
+
+    // Wrong PKCE verifier rejected
+    let bad_tok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "grant_type=authorization_code&code={huginn_code}&code_verifier=wrong-verifier-00000000000000000000000000000&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&client_id={client_id}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_tok.status(), StatusCode::BAD_REQUEST);
+
+    // Concurrent PKCE token exchange: exactly ONE succeeds (200), the other fails (400)
+    let form_body = format!(
+        "grant_type=authorization_code&code={huginn_code}&code_verifier={verifier}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&client_id={client_id}"
+    );
+    let (tok_a, tok_b) = tokio::join!(
+        app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form_body.clone()))
+                .unwrap(),
+        ),
+        app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form_body))
+                .unwrap(),
+        ),
+    );
+    let (ra, rb) = (tok_a.unwrap(), tok_b.unwrap());
+    let (ok_tok, err_tok) = if ra.status() == StatusCode::OK {
+        (ra, rb)
+    } else {
+        (rb, ra)
+    };
+    assert_eq!(ok_tok.status(), StatusCode::OK);
+    assert_eq!(err_tok.status(), StatusCode::BAD_REQUEST);
+    let tok_json: Value =
+        serde_json::from_slice(&to_bytes(ok_tok.into_body(), 16384).await.unwrap()).unwrap();
+    let bearer = tok_json["access_token"].as_str().unwrap();
+    assert!(bearer.starts_with("tcrs_live_"));
+
+    // Replay of same authorization code is rejected
+    let replay_tok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "grant_type=authorization_code&code={huginn_code}&code_verifier={verifier}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&client_id={client_id}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_tok.status(), StatusCode::BAD_REQUEST);
+
+    // Newly provisioned OAuth token works immediately on project context endpoint
+    let (ctx_st, ctx_body) = http(
+        &app,
+        "GET",
+        &format!("/api/v1/projects/{slug}/context"),
+        bearer,
+        "unused",
+        json!({}),
+    )
+    .await;
+    assert_eq!(ctx_st, 200, "{ctx_body}");
+    assert_eq!(ctx_body["project_slug"], slug);
+
+    gh_srv.abort();
+}

@@ -54,6 +54,14 @@
         reverse_proxy 127.0.0.1:18765
     }
 
+    # Optional: uncomment when GitHub OAuth 2.1 (`GITHUB_CLIENT_ID`) is enabled
+    # @public_oauth {
+    #     path /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp /.well-known/oauth-authorization-server /oauth/register /oauth/authorize /oauth/github/callback /oauth/token
+    # }
+    # handle @public_oauth {
+    #     reverse_proxy 127.0.0.1:18765
+    # }
+
     handle {
         respond 404
     }
