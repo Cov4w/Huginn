@@ -1503,12 +1503,12 @@ async fn postgres_github_oauth_flow() {
                 if auth == "Bearer gho_allowed" {
                     (
                         StatusCode::OK,
-                        Json(json!({ "login": "teammate-gh", "name": "Team Mate" })),
+                        Json(json!({ "id": 4242, "login": "teammate-gh", "name": "Team Mate" })),
                     )
                 } else {
                     (
                         StatusCode::OK,
-                        Json(json!({ "login": "outsider-gh", "name": "Outsider" })),
+                        Json(json!({ "id": 9999, "login": "outsider-gh", "name": "Outsider" })),
                     )
                 }
             }),
@@ -1521,9 +1521,16 @@ async fn postgres_github_oauth_flow() {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
                 if auth == "Bearer gho_allowed" {
-                    StatusCode::OK
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "permissions": { "push": true, "pull": true } })),
+                    )
                 } else {
-                    StatusCode::NOT_FOUND
+                    // Simulate public repo returning 200 OK without push permission -> must still be denied!
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "permissions": { "push": false, "pull": true } })),
+                    )
                 }
             }),
         );
@@ -1617,7 +1624,22 @@ async fn postgres_github_oauth_flow() {
         "/oauth/authorize?client_id={client_id}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&response_type=code&code_challenge={challenge}&code_challenge_method=S256&state=cli-state-1"
     );
 
-    // 4. Unauthorized GitHub user is blocked with 403
+    // 4a. Wrong resource parameter is rejected
+    let bad_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "{auth_uri}&resource=https%3A%2F%2Fevil.example%2Fmcp"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+
+    // 4b. Unauthorized GitHub user (even with public-repo 200 OK & push=false) is blocked with 403
     let r1 = app
         .clone()
         .oneshot(
@@ -1629,6 +1651,16 @@ async fn postgres_github_oauth_flow() {
         .await
         .unwrap();
     assert_eq!(r1.status(), StatusCode::TEMPORARY_REDIRECT);
+    let cookie1 = r1
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
     let loc1 = url::Url::parse(r1.headers().get("location").unwrap().to_str().unwrap()).unwrap();
     let st1 = loc1
         .query_pairs()
@@ -1636,6 +1668,21 @@ async fn postgres_github_oauth_flow() {
         .unwrap()
         .1
         .into_owned();
+    // Missing browser cookie -> 403 CSRF protection
+    let cb_no_cookie = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/oauth/github/callback?code=gh-code-allowed&state={st1}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_no_cookie.status(), StatusCode::FORBIDDEN);
+    // With cookie but push=false -> 403
     let cb_denied = app
         .clone()
         .oneshot(
@@ -1643,6 +1690,7 @@ async fn postgres_github_oauth_flow() {
                 .uri(format!(
                     "/oauth/github/callback?code=gh-code-denied&state={st1}"
                 ))
+                .header("cookie", &cookie1)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1650,7 +1698,7 @@ async fn postgres_github_oauth_flow() {
         .unwrap();
     assert_eq!(cb_denied.status(), StatusCode::FORBIDDEN);
 
-    // 5. Authorized GitHub collaborator receives one-time code -> PKCE token exchange -> live API access
+    // 5. Authorized GitHub collaborator receives one-time code -> concurrent PKCE exchange -> live API access
     let r2 = app
         .clone()
         .oneshot(
@@ -1661,6 +1709,16 @@ async fn postgres_github_oauth_flow() {
         )
         .await
         .unwrap();
+    let cookie2 = r2
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
     let loc2 = url::Url::parse(r2.headers().get("location").unwrap().to_str().unwrap()).unwrap();
     let st2 = loc2
         .query_pairs()
@@ -1675,6 +1733,7 @@ async fn postgres_github_oauth_flow() {
                 .uri(format!(
                     "/oauth/github/callback?code=gh-code-allowed&state={st2}"
                 ))
+                .header("cookie", &cookie2)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1711,22 +1770,36 @@ async fn postgres_github_oauth_flow() {
         .unwrap();
     assert_eq!(bad_tok.status(), StatusCode::BAD_REQUEST);
 
-    // Valid PKCE verifier succeeds and issues tcrs_live_ Bearer token
-    let ok_tok = app
-        .clone()
-        .oneshot(
+    // Concurrent PKCE token exchange: exactly ONE succeeds (200), the other fails (400)
+    let form_body = format!(
+        "grant_type=authorization_code&code={huginn_code}&code_verifier={verifier}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&client_id={client_id}"
+    );
+    let (tok_a, tok_b) = tokio::join!(
+        app.clone().oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/oauth/token")
                 .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(format!(
-                    "grant_type=authorization_code&code={huginn_code}&code_verifier={verifier}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&client_id={client_id}"
-                )))
+                .body(Body::from(form_body.clone()))
                 .unwrap(),
-        )
-        .await
-        .unwrap();
+        ),
+        app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form_body))
+                .unwrap(),
+        ),
+    );
+    let (ra, rb) = (tok_a.unwrap(), tok_b.unwrap());
+    let (ok_tok, err_tok) = if ra.status() == StatusCode::OK {
+        (ra, rb)
+    } else {
+        (rb, ra)
+    };
     assert_eq!(ok_tok.status(), StatusCode::OK);
+    assert_eq!(err_tok.status(), StatusCode::BAD_REQUEST);
     let tok_json: Value =
         serde_json::from_slice(&to_bytes(ok_tok.into_body(), 16384).await.unwrap()).unwrap();
     let bearer = tok_json["access_token"].as_str().unwrap();

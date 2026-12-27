@@ -1,9 +1,9 @@
-use crate::provision_oauth_token;
+use crate::provision_oauth_token_in_tx;
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -13,11 +13,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use url::Url;
 
 const TOKEN_TTL_DAYS: i32 = 30;
 const TOKEN_TTL_SECS: u64 = (TOKEN_TTL_DAYS as u64) * 86_400;
+const STATE_COOKIE: &str = "huginn_oauth_state";
 
 #[derive(Clone, Debug)]
 pub struct OAuthConfig {
@@ -110,12 +115,39 @@ impl OAuthConfig {
     }
 }
 
+struct RegLimiter {
+    tokens: f64,
+    last: Instant,
+}
+
+impl RegLimiter {
+    fn new() -> Self {
+        Self {
+            tokens: 10.0,
+            last: Instant::now(),
+        }
+    }
+    fn allow(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * (10.0 / 60.0)).min(10.0);
+        self.last = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Clone)]
 struct OAuthState {
     db: PgPool,
     pepper: Arc<str>,
     cfg: Arc<OAuthConfig>,
     http: Client,
+    reg_limiter: Arc<Mutex<RegLimiter>>,
 }
 
 pub fn router(db: PgPool, pepper: Arc<str>, cfg: Arc<OAuthConfig>) -> Router {
@@ -131,6 +163,7 @@ pub fn router(db: PgPool, pepper: Arc<str>, cfg: Arc<OAuthConfig>) -> Router {
         pepper,
         cfg,
         http,
+        reg_limiter: Arc::new(Mutex::new(RegLimiter::new())),
     };
     Router::new()
         .route(
@@ -189,10 +222,25 @@ pub fn is_allowed_redirect_uri(raw: &str) -> bool {
     };
     match parsed.scheme() {
         "http" => matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
-        "https" => parsed.host_str().is_some(),
+        "https" => matches!(parsed.host_str(), Some("claude.ai" | "chatgpt.com")),
         "cursor" | "vscode" | "antigravity" | "windsurf" => true,
         _ => false,
     }
+}
+
+fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    for raw in headers.get_all(header::COOKIE).iter() {
+        let Ok(s) = raw.to_str() else { continue };
+        for part in s.split(';') {
+            let Some((k, v)) = part.trim().split_once('=') else {
+                continue;
+            };
+            if k.trim() == name {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
 }
 
 pub fn verify_pkce_s256(code_verifier: &str, expected_challenge: &str) -> bool {
@@ -247,6 +295,18 @@ async fn register_client(
     State(st): State<OAuthState>,
     Json(req): Json<RegisterRequest>,
 ) -> Response {
+    if !st
+        .reg_limiter
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allow()
+    {
+        return oauth_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "temporarily_unavailable",
+            "registration rate limit exceeded",
+        );
+    }
     if req.redirect_uris.is_empty()
         || req.redirect_uris.len() > 8
         || !req
@@ -309,6 +369,7 @@ struct AuthorizeQuery {
     code_challenge: String,
     code_challenge_method: Option<String>,
     state: Option<String>,
+    resource: Option<String>,
 }
 
 async fn authorize(State(st): State<OAuthState>, Query(q): Query<AuthorizeQuery>) -> Response {
@@ -317,6 +378,16 @@ async fn authorize(State(st): State<OAuthState>, Query(q): Query<AuthorizeQuery>
             StatusCode::BAD_REQUEST,
             "unsupported_response_type",
             "only response_type=code is supported",
+        );
+    }
+    let expected_resource = format!("{}/mcp", st.cfg.public_base_url);
+    if let Some(res) = q.resource.as_deref()
+        && res.trim_end_matches('/') != expected_resource
+    {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_target",
+            "resource does not match this MCP server",
         );
     }
     if q.code_challenge_method.as_deref() != Some("S256")
@@ -395,7 +466,19 @@ async fn authorize(State(st): State<OAuthState>, Query(q): Query<AuthorizeQuery>
         .append_pair("redirect_uri", &callback_uri)
         .append_pair("scope", scope)
         .append_pair("state", &internal_state);
-    Redirect::temporary(gh_url.as_str()).into_response()
+    let secure = if st.cfg.public_base_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{STATE_COOKIE}={internal_state}; HttpOnly; SameSite=Lax; Path=/oauth/github/callback; Max-Age=600{secure}"
+    );
+    let mut resp = Redirect::temporary(gh_url.as_str()).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
 }
 
 #[derive(Deserialize)]
@@ -412,12 +495,29 @@ struct GithubTokenResponse {
 
 #[derive(Deserialize)]
 struct GithubUser {
+    id: u64,
     login: String,
     name: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct GithubRepo {
+    permissions: Option<GithubRepoPermissions>,
+}
+
+#[derive(Deserialize)]
+struct GithubRepoPermissions {
+    #[serde(default)]
+    admin: bool,
+    #[serde(default)]
+    maintain: bool,
+    #[serde(default)]
+    push: bool,
+}
+
 async fn github_callback(
     State(st): State<OAuthState>,
+    headers: HeaderMap,
     Query(q): Query<GithubCallbackQuery>,
 ) -> Response {
     if let Some(err) = q.error {
@@ -434,6 +534,13 @@ async fn github_callback(
             "missing code or state",
         );
     };
+    if extract_cookie(&headers, STATE_COOKIE) != Some(internal_state.as_str()) {
+        return oauth_error(
+            StatusCode::FORBIDDEN,
+            "access_denied",
+            "oauth browser session state mismatch",
+        );
+    }
     let row: Option<(String, Option<String>)> = match sqlx::query_as(
         "SELECT redirect_uri, client_state FROM oauth_auth_requests
          WHERE state = $1 AND auth_code IS NULL AND NOT consumed AND expires_at > NOW()",
@@ -538,7 +645,7 @@ async fn github_callback(
         );
     }
 
-    // Verify authorization: explicit allowlist OR access to GITHUB_ALLOWED_REPO
+    // Verify authorization: explicit allowlist OR collaborator write/maintain/admin permission on GITHUB_ALLOWED_REPO
     let mut authorized = st.cfg.allowed_users.contains(&login_lower);
     if !authorized && let Some(repo) = st.cfg.allowed_repo.as_deref() {
         let repo_url = format!("{}/repos/{repo}", st.cfg.github_api_base);
@@ -551,28 +658,34 @@ async fn github_callback(
             .send()
             .await
             && repo_resp.status().is_success()
+            && let Ok(meta) = repo_resp.json::<GithubRepo>().await
+            && let Some(perms) = meta.permissions
+            && (perms.push || perms.maintain || perms.admin)
         {
             authorized = true;
         }
     }
     if !authorized {
-        tracing::warn!(github_login = %login_lower, "rejected unauthorized GitHub OAuth login");
+        tracing::warn!(github_id = gh_user.id, github_login = %login_lower, "rejected unauthorized GitHub OAuth login");
         return oauth_error(
             StatusCode::FORBIDDEN,
             "access_denied",
-            "your GitHub account does not have access to this Huginn project",
+            "your GitHub account does not have collaborator push access to this Huginn project",
         );
     }
 
-    let display_name = gh_user
+    // Bind member identity to immutable numeric GitHub user ID (never collides with manually bootstrapped ADMIN keys)
+    let external_key = format!("gh:{}", gh_user.id);
+    let base_name = gh_user
         .name
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&gh_user.login)
+        .unwrap_or(&gh_user.login);
+    let display_name: String = format!("{base_name} (@{})", gh_user.login)
         .chars()
         .take(80)
-        .collect::<String>();
+        .collect();
     let huginn_code = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 24]>());
     let updated = match sqlx::query(
         "UPDATE oauth_auth_requests
@@ -581,7 +694,7 @@ async fn github_callback(
     )
     .bind(&internal_state)
     .bind(&huginn_code)
-    .bind(&login_lower)
+    .bind(&external_key)
     .bind(&display_name)
     .execute(&st.db)
     .await
@@ -748,7 +861,7 @@ async fn exchange_token(State(st): State<OAuthState>, headers: HeaderMap, body: 
             "client_id, redirect_uri, or PKCE code_verifier mismatch",
         );
     }
-    let github_name: String = sqlx::query_scalar(
+    let github_name: String = match sqlx::query_scalar(
         "UPDATE oauth_auth_requests SET consumed = TRUE WHERE state = $1
          RETURNING COALESCE(github_name, $2)",
     )
@@ -756,17 +869,20 @@ async fn exchange_token(State(st): State<OAuthState>, headers: HeaderMap, body: 
     .bind(&github_login)
     .fetch_one(&mut *tx)
     .await
-    .unwrap_or_else(|_| github_login.clone());
-    if tx.commit().await.is_err() {
-        return oauth_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "db error",
-        );
-    }
+    {
+        Ok(name) => name,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to consume oauth authorization code");
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "db error",
+            );
+        }
+    };
 
-    let raw_token = match provision_oauth_token(
-        &st.db,
+    let raw_token = match provision_oauth_token_in_tx(
+        &mut tx,
         &st.pepper,
         &project_slug,
         &github_login,
@@ -785,6 +901,14 @@ async fn exchange_token(State(st): State<OAuthState>, headers: HeaderMap, body: 
             );
         }
     };
+    if let Err(e) = tx.commit().await {
+        tracing::error!(error = %e, "failed to commit oauth token transaction");
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "db error",
+        );
+    }
     tracing::info!(
         project = %project_slug,
         github_login = %github_login,
@@ -820,6 +944,7 @@ mod tests {
         ));
 
         assert!(!is_allowed_redirect_uri("http://evil.example.com/cb"));
+        assert!(!is_allowed_redirect_uri("https://evil.example.com/cb"));
         assert!(!is_allowed_redirect_uri("javascript:alert(1)"));
         assert!(!is_allowed_redirect_uri("data:text/html,hi"));
         assert!(!is_allowed_redirect_uri("not a url"));

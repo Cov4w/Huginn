@@ -371,9 +371,9 @@ pub async fn issue_key(
 }
 
 /// Auto-provisions a GitHub-authenticated member into `slug` (preserving ADMIN if already assigned)
-/// and issues a time-limited `tcrs_live_` Bearer token backed by `api_credentials`.
-pub async fn provision_oauth_token(
-    db: &PgPool,
+/// and issues a time-limited `tcrs_live_` Bearer token inside the caller's transaction.
+pub async fn provision_oauth_token_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     pepper: &str,
     slug: &str,
     external: &str,
@@ -395,18 +395,17 @@ pub async fn provision_oauth_token(
     {
         return Err(error(400, "INVALID_INPUT"));
     }
-    let mut tx = db.begin().await?;
     sqlx::query(
         "INSERT INTO projects(slug,name,server_epoch) VALUES($1,$1,$2) ON CONFLICT(slug) DO NOTHING",
     )
     .bind(slug)
     .bind(format!("ep_{}", Uuid::new_v4()))
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     let project: Uuid =
         sqlx::query_scalar("SELECT id FROM projects WHERE slug=$1 FOR NO KEY UPDATE")
             .bind(slug)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
     let member: Uuid = sqlx::query_scalar(
         "INSERT INTO members(external_key,display_name) VALUES($1,$2)
@@ -415,7 +414,7 @@ pub async fn provision_oauth_token(
     )
     .bind(external)
     .bind(&display_name)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     sqlx::query(
         "INSERT INTO project_members(project_id,member_id,role) VALUES($1,$2,'MEMBER')
@@ -423,7 +422,7 @@ pub async fn provision_oauth_token(
     )
     .bind(project)
     .bind(member)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     let (prefix, raw) = generate_raw_key();
     sqlx::query(
@@ -435,9 +434,8 @@ pub async fn provision_oauth_token(
     .bind(prefix)
     .bind(digest(pepper, &raw))
     .bind(expires_days)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(raw)
 }
 

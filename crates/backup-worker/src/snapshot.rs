@@ -214,6 +214,7 @@ pub async fn capture_consistent_snapshot(
         .arg(format!("--snapshot={snapshot_id}"))
         .arg("--exclude-table-data=api_credentials")
         .arg("--exclude-table-data=idempotency_keys")
+        .arg("--exclude-table-data=oauth_auth_requests")
         .arg("--file")
         .arg(&dump_path);
     for (k, v) in pg_envs {
