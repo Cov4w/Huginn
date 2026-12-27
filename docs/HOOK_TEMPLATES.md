@@ -1,12 +1,30 @@
 # AI Agent MCP 연동 및 Hook 설정 템플릿
 
-본 문서는 이기종 AI 개발 환경(**Claude Code**, **OpenAI Codex CLI**, **Gemini CLI**)에서 Huginn(TCRS) 서버에 연결하고, `AGENTS.md` 행동 규칙을 Hook으로 보완하기 위한 표준 설정 예시를 제공합니다.
+본 문서는 이기종 AI 개발 환경(**Claude Code**, **OpenAI Codex CLI**, **Cursor**, **Antigravity**, **Gemini CLI**)에서 Huginn(TCRS) 서버에 연결하고, `AGENTS.md` 행동 규칙을 Hook으로 보완하기 위한 표준 설정 예시를 제공합니다.
 
 > **주의 (`Stop` 훅 오완료 방지)**: 단순 세션 종료(`Stop`) 훅에서 `complete_task`를 자동 호출하지 마십시오. 작업이 실제로 완료되고 변경 파일·테스트 결과가 확인된 경우에만 `complete_task`를 호출합니다.
 
 ---
 
-## 1. 공통 환경 변수
+## 0. GitHub OAuth 2.1 연동 (권장 — API Key 전달 불필요)
+
+서버에 GitHub OAuth(`GITHUB_CLIENT_ID`, `GITHUB_ALLOWED_REPO` 등)가 활성화된 경우, 팀원은 별도 API 키나 환경 변수 없이 **URL 1개**만 등록하고 브라우저에서 동의 → GitHub 로그인을 완료하면 자동 인증됩니다.
+
+- **Claude Code**:
+  ```sh
+  claude mcp add --transport http huginn "https://<your-domain>/mcp"
+  ```
+- **OpenAI Codex CLI** (`~/.codex/config.toml`):
+  ```toml
+  [mcp_servers.huginn]
+  url = "https://<your-domain>/mcp"
+  ```
+  등록 후 `codex mcp login huginn` 실행
+- **Cursor / Antigravity**: MCP 설정에 원격 HTTP URL `https://<your-domain>/mcp` 추가 후 브라우저 OAuth 로그인 진행
+
+---
+
+## 1. 수동 API Key 연동 시 공통 환경 변수
 
 팀원은 본인의 API Key와 서버 주소만 환경 변수로 설정합니다 (도메인 연결 전 로컬/SSH 터널 시 `http://127.0.0.1:18765`, 도메인 연결 후 `https://<your-domain>`):
 
