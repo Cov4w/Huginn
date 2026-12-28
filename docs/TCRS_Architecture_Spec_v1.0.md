@@ -261,7 +261,7 @@ graph LR
         D1["Mac/Linux/Windows<br/>Claude Code / Codex"]
     end
 
-    subgraph Host["Huginn 운영 서버 (cova_linux)"]
+    subgraph Host["Huginn 운영 서버 (Linux Host)"]
         subgraph NetPub["tcrs-edge network"]
             Caddy["Caddy (443/TCP)<br/>자동 TLS"]
         end
@@ -276,7 +276,7 @@ graph LR
     Cloud[("Cloudflare R2 / Backblaze B2<br/>SSE 암호화 · Versioning · Lifecycle")]
 
     D1 -- "huginn.example.com:443/mcp (예시)" --> Caddy
-    Ops["운영자"] -- "Tailscale + SSH" --> Admin["cova_linux 관리 세션"]
+    Ops["운영자"] -- "Tailscale + SSH" --> Admin["운영 서버 관리 세션"]
     Admin -- "내부 관리 API" --> App
     Caddy -- "HTTP 8080" --> App
     App --> DB
@@ -1541,7 +1541,7 @@ pub trait FallbackUrlSigner: Send + Sync {
 
 **공개 전 검증 순서**
 
-1. Phase 0은 `cova_linux`의 루프백과 SSH 터널로만 테스트한다. Phase 2의 API Key 인증, 프로젝트 격리, 역할·소유권 검사 및 요청 제한 검증을 마칠 때까지 인터넷 공개를 금지한다.
+1. Phase 0은 운영 서버의 루프백과 SSH 터널로만 테스트한다. Phase 2의 API Key 인증, 프로젝트 격리, 역할·소유권 검사 및 요청 제한 검증을 마칠 때까지 인터넷 공개를 금지한다.
 2. Phase 4 전에 도메인 등록·갱신 담당자를 지정하고 DNS와 서버의 443 도달성을 확인한다. 공인 IP, 동적 IP, CGNAT 여부에 따라 직접 연결 또는 터널을 결정한다. Caddy 인증서 발급·자동 갱신과 만료 알림을 검증한다.
 3. 공개 경로에 WAF, IP 허용 목록, 요청 제한을 적용한다. Tailscale을 끈 허용된 외부 환경에서 실제 팀원 클라이언트로 MCP 초기화·조회·예약과 REST 대체 경로를 확인한다. 누락·폐기한 키는 401, 권한 위반은 403으로 거절하고 내부 전용 경로와 포트가 외부에서 차단되는지 확인한다.
 
@@ -1826,7 +1826,7 @@ pub trait FallbackUrlSigner: Send + Sync {
 | **[미확정 사항-1]** | Rust 툴체인 MSRV (`sqlx 0.9.1` Rust 1.94+ vs 보수적 `sqlx 0.8.x` Rust 1.85+) | CI 환경 확인 필요 | Phase 0 (WBS-0.1) |
 | **[미확정 사항-2]** | 클라우드 스토리지 최종 사업자 선택 (1순위 Cloudflare R2 vs 2순위 Backblaze B2) | 계정/결제 정책 확인 필요 | Phase 3 착수 전 |
 | **[확정 요구사항]** | 구매 도메인으로 팀원에게 HTTPS MCP·REST 제공 | 운영자 접속은 Tailscale로 분리 | §21.2 |
-| **[미확정 사항-3]** | 실제 도메인명, 등록업체, DNS 및 443 연결 방식 | 구매 가능 여부와 `cova_linux` 회선 조건 확인 | Phase 4 착수 전 |
+| **[미확정 사항-3]** | 실제 도메인명, 등록업체, DNS 및 443 연결 방식 | 구매 가능 여부와 운영 서버 회선 조건 확인 | Phase 4 착수 전 |
 | **[미확정 사항-4]** | 대소문자 비구분 파일시스템(macOS/Windows) 팀의 `case_insensitive_paths` 기본값 여부 | 팀 OS 구성 확인 필요 | Phase 1 (WBS-1.1) |
 | **[미확정 사항-5]** | `backup-worker` 실패 알림 채널 (Slack Webhook vs Email vs Discord) | 팀 메신저 확인 필요 | Phase 3 (WBS-3.3) |
 
