@@ -1,6 +1,6 @@
 # Huginn
 
-Huginn은 같은 저장소에서 작업하는 팀이 개발 범위를 예약하고 진행 상황을 공유하는 경량 협업 미들웨어 서버입니다. Axum REST와 rmcp Streamable HTTP가 같은 PostgreSQL 17 서비스와 권한 검사를 사용하며, MCP `initialize` 응답의 `instructions`로 핵심 협업 규칙을 중앙 제공합니다. 서버를 다시 시작해도 예약과 응답 영수증은 유지됩니다.
+Huginn은 같은 저장소에서 작업하는 팀이 개발 범위를 예약하고 진행 상황을 공유하는 경량 협업 미들웨어 서버입니다. Axum REST와 rmcp Streamable HTTP가 같은 PostgreSQL 17 서비스와 권한 검사를 사용하며, MCP `initialize` 응답의 `instructions`로 핵심 협업 규칙(및 선택적 `HUGINN_EXTRA_INSTRUCTIONS` 팀 규칙)을 중앙 제공합니다. 서버를 다시 시작해도 예약과 응답 영수증은 유지됩니다.
 
 ## 처음 실행하기
 

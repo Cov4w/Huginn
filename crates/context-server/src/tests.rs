@@ -99,7 +99,7 @@ async fn transports_reject_cross_project_before_database_access() {
         member: Uuid::new_v4(),
         role: "MEMBER".into(),
     };
-    let router = routes(pool.clone(), None)
+    let router = routes(pool.clone(), None, build_instructions(None))
         .layer(axum::Extension(actor))
         .with_state(pool.clone());
     let mcp = tool(
@@ -1557,6 +1557,7 @@ async fn postgres_github_oauth_flow() {
         RateLimiter::new(),
         None,
         Some(cfg),
+        None,
     );
 
     // 1. Unauthenticated /mcp returns 401 with WWW-Authenticate resource_metadata
@@ -1934,4 +1935,18 @@ async fn postgres_github_oauth_flow() {
     assert!(wc_html.contains("tcrs_live_"));
 
     gh_srv.abort();
+}
+
+#[test]
+fn extra_instructions_appended_when_non_empty() {
+    assert_eq!(build_instructions(None).as_ref(), BASE_INSTRUCTIONS);
+    assert_eq!(
+        build_instructions(Some("   \n ")).as_ref(),
+        BASE_INSTRUCTIONS
+    );
+    let combined = build_instructions(Some("  Sync team docs on complete.  "));
+    assert_eq!(
+        combined.as_ref(),
+        format!("{BASE_INSTRUCTIONS}\n\nSync team docs on complete.")
+    );
 }
