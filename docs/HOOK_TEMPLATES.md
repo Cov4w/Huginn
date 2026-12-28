@@ -20,7 +20,10 @@
   url = "https://<your-domain>/mcp"
   ```
   등록 후 `codex mcp login huginn` 실행
-- **Cursor / Antigravity**: MCP 설정에 원격 HTTP URL `https://<your-domain>/mcp` 추가 후 브라우저 OAuth 로그인 진행
+- **Cursor**: MCP 설정에 원격 HTTP URL `https://<your-domain>/mcp` 추가 후 브라우저 OAuth 로그인 진행
+- **Antigravity / Gemini CLI** (커스텀 HTTP 서버에 OAuth 2.1 자동 팝업이 없는 클라이언트):
+  1. 브라우저에서 `https://<your-domain>/oauth/connect` 접속 → **Continue with GitHub**
+  2. 화면에 1회 표시되는 `mcpServers.huginn` JSON을 `~/.gemini/config/mcp_config.json`에 복사(`chmod 600`) 후 `/mcp`에서 재연결
 
 ---
 

@@ -23,6 +23,7 @@ use url::Url;
 const TOKEN_TTL_DAYS: i32 = 30;
 const TOKEN_TTL_SECS: u64 = (TOKEN_TTL_DAYS as u64) * 86_400;
 const STATE_COOKIE: &str = "huginn_oauth_state";
+const WEB_CONNECT_SENTINEL: &str = "__web_connect__";
 
 #[derive(Clone, Debug)]
 pub struct OAuthConfig {
@@ -179,6 +180,7 @@ pub fn router(db: PgPool, pepper: Arc<str>, cfg: Arc<OAuthConfig>) -> Router {
             get(authorization_server_metadata),
         )
         .route("/oauth/register", post(register_client))
+        .route("/oauth/connect", get(web_connect))
         .route("/oauth/authorize", get(authorize))
         .route("/oauth/authorize/confirm", post(authorize_confirm))
         .route("/oauth/github/callback", get(github_callback))
@@ -368,6 +370,102 @@ async fn register_client(
         })),
     )
         .into_response()
+}
+
+/// Self-service browser flow for MCP clients that do not support OAuth 2.1 DCR (e.g. Antigravity CLI, Gemini CLI).
+async fn web_connect(State(st): State<OAuthState>) -> Response {
+    if !st
+        .reg_limiter
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allow()
+    {
+        return oauth_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "temporarily_unavailable",
+            "too many connect attempts; retry shortly",
+        );
+    }
+    let internal_state = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 24]>());
+    let mut tx = match st.db.begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to begin web_connect tx");
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "db error",
+            );
+        }
+    };
+    if let Err(e) = sqlx::query(
+        "INSERT INTO oauth_clients(client_id, client_name, redirect_uris)
+         VALUES($1, 'Huginn Web Connect', ARRAY[$1])
+         ON CONFLICT(client_id) DO NOTHING",
+    )
+    .bind(WEB_CONNECT_SENTINEL)
+    .execute(&mut *tx)
+    .await
+    {
+        tracing::error!(error = %e, "failed to ensure web_connect sentinel client");
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "db error",
+        );
+    }
+    if let Err(e) = sqlx::query(
+        "INSERT INTO oauth_auth_requests(state, client_id, redirect_uri, client_state, code_challenge, project_slug, expires_at)
+         VALUES($1, $2, $2, NULL, 'web_connect', $3, NOW() + INTERVAL '10 minutes')",
+    )
+    .bind(&internal_state)
+    .bind(WEB_CONNECT_SENTINEL)
+    .bind(&st.cfg.default_project)
+    .execute(&mut *tx)
+    .await
+    {
+        tracing::error!(error = %e, "failed to store web_connect state");
+        return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "db error");
+    }
+    if let Err(e) = tx.commit().await {
+        tracing::error!(error = %e, "failed to commit web_connect tx");
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "db error",
+        );
+    }
+
+    let secure = if st.cfg.public_base_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{STATE_COOKIE}={internal_state}; HttpOnly; SameSite=Lax; Path=/oauth; Max-Age=600{secure}"
+    );
+    let body = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Connect Huginn MCP</title></head>\
+         <body style=\"font-family:system-ui,sans-serif;max-width:520px;margin:48px auto;padding:0 16px;line-height:1.5\">\
+         <h2>Connect Huginn MCP</h2>\
+         <p>Sign in with GitHub to issue your personal 30-day Bearer token for <strong>{project}</strong> (for Antigravity CLI, Gemini CLI, or any header-based MCP client).</p>\
+         <form method=\"POST\" action=\"/oauth/authorize/confirm\">\
+         <input type=\"hidden\" name=\"state\" value=\"{state}\">\
+         <button type=\"submit\" style=\"padding:10px 18px;font-size:15px;cursor:pointer\">Continue with GitHub</button>\
+         </form></body></html>",
+        project = html_escape(&st.cfg.default_project),
+        state = html_escape(&internal_state),
+    );
+    let mut resp = (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Html(body),
+    )
+        .into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
 }
 
 #[derive(Deserialize)]
@@ -609,8 +707,8 @@ async fn github_callback(
             "oauth browser session state mismatch",
         );
     }
-    let row: Option<(String, Option<String>)> = match sqlx::query_as(
-        "SELECT redirect_uri, client_state FROM oauth_auth_requests
+    let row: Option<(String, Option<String>, String)> = match sqlx::query_as(
+        "SELECT redirect_uri, client_state, project_slug FROM oauth_auth_requests
          WHERE state = $1 AND auth_code IS NULL AND NOT consumed AND expires_at > NOW()",
     )
     .bind(&internal_state)
@@ -627,7 +725,7 @@ async fn github_callback(
             );
         }
     };
-    let Some((redirect_uri, client_state)) = row else {
+    let Some((redirect_uri, client_state, project_slug)) = row else {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
@@ -756,6 +854,115 @@ async fn github_callback(
         .chars()
         .take(80)
         .collect();
+    // Self-service browser flow: consume state + issue 30-day token atomically and show copyable mcp_config.json
+    if redirect_uri == WEB_CONNECT_SENTINEL {
+        let mut tx = match st.db.begin().await {
+            Ok(tx) => tx,
+            Err(_) => {
+                return oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "db error",
+                );
+            }
+        };
+        let consumed = match sqlx::query(
+            "UPDATE oauth_auth_requests
+             SET consumed = TRUE, github_login = $2, github_name = $3
+             WHERE state = $1 AND auth_code IS NULL AND NOT consumed AND expires_at > NOW()",
+        )
+        .bind(&internal_state)
+        .bind(&external_key)
+        .bind(&display_name)
+        .execute(&mut *tx)
+        .await
+        {
+            Ok(r) => r.rows_affected(),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to consume web_connect state");
+                return oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "db error",
+                );
+            }
+        };
+        if consumed != 1 {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "oauth state expired or already used",
+            );
+        }
+        let raw_token = match provision_oauth_token_in_tx(
+            &mut tx,
+            &st.pepper,
+            &project_slug,
+            &external_key,
+            display_name.clone(),
+            TOKEN_TTL_DAYS,
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::error!(code = e.code, "failed to provision web_connect token");
+                return oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "failed to issue token",
+                );
+            }
+        };
+        if let Err(e) = tx.commit().await {
+            tracing::error!(error = %e, "failed to commit web_connect token");
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "db error",
+            );
+        }
+        tracing::info!(
+            project = %project_slug,
+            github_login = %external_key,
+            "issued github web-connect bearer token"
+        );
+        let mcp_url = format!("{}/mcp", st.cfg.public_base_url);
+        let snippet = serde_json::to_string_pretty(&json!({
+            "huginn": {
+                "url": mcp_url,
+                "headers": {
+                    "Authorization": format!("Bearer {raw_token}")
+                }
+            }
+        }))
+        .unwrap_or_default();
+        let body = format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Huginn MCP Connected</title></head>\
+             <body style=\"font-family:system-ui,sans-serif;max-width:680px;margin:40px auto;padding:0 16px;line-height:1.5\">\
+             <h2>Huginn MCP Token Ready</h2>\
+             <p><strong>Account:</strong> {name} (<code>{ext}</code>) · <strong>Project:</strong> <code>{proj}</code> · <strong>Expires:</strong> {days} days</p>\
+             <p style=\"color:#b45309\"><strong>Shown once:</strong> Add this under <code>mcpServers</code> in <code>~/.gemini/config/mcp_config.json</code> (permissions <code>chmod 600</code>). Never commit tokens to Git.</p>\
+             <pre id=\"cfg\" style=\"background:#111827;color:#f9fafb;padding:14px;border-radius:8px;overflow:auto\">{snippet}</pre>\
+             <button onclick=\"navigator.clipboard.writeText(document.getElementById('cfg').textContent).then(()=>this.textContent='Copied!')\" style=\"padding:8px 16px;font-size:14px;cursor:pointer\">Copy JSON</button>\
+             </body></html>",
+            name = html_escape(&display_name),
+            ext = html_escape(&external_key),
+            proj = html_escape(&project_slug),
+            days = TOKEN_TTL_DAYS,
+            snippet = html_escape(&snippet),
+        );
+        return (
+            StatusCode::OK,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::REFERRER_POLICY, "no-referrer"),
+            ],
+            Html(body),
+        )
+            .into_response();
+    }
+
     let huginn_code = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 24]>());
     let updated = match sqlx::query(
         "UPDATE oauth_auth_requests
