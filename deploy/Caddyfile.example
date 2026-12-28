@@ -1,5 +1,5 @@
 # Caddy Reverse Proxy Template for Huginn (TCRS)
-# Activate after purchasing a domain and pointing DNS A/AAAA to cova_linux.
+# Activate after purchasing a domain and pointing DNS A/AAAA to your Linux host.
 # Spec §21.2: expose ONLY exact team MCP and §14.1 REST method+path pairs; block /health, /ready, /admin/* (403) and all other paths (404).
 # When running Caddy on the host, upstream is `127.0.0.1:18765` (or `context-server:18765` on the Compose network).
 
