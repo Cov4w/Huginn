@@ -1869,5 +1869,69 @@ async fn postgres_github_oauth_flow() {
     assert_eq!(ctx_st, 200, "{ctx_body}");
     assert_eq!(ctx_body["project_slug"], slug);
 
+    // 6. Self-service /oauth/connect flow (for Antigravity / header-based MCP clients)
+    let wc_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/oauth/connect")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wc_res.status(), StatusCode::OK);
+    let wc_cookie = wc_res
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let wc_state = wc_cookie.split_once('=').unwrap().1.to_owned();
+    let wc_confirm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/authorize/confirm")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("cookie", &wc_cookie)
+                .body(Body::from(format!("state={wc_state}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wc_confirm.status(), StatusCode::SEE_OTHER);
+    let wc_cb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/oauth/github/callback?code=gh-code-allowed&state={wc_state}"
+                ))
+                .header("cookie", &wc_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wc_cb.status(), StatusCode::OK);
+    assert_eq!(
+        wc_cb
+            .headers()
+            .get("cache-control")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-store"
+    );
+    let wc_html =
+        String::from_utf8(to_bytes(wc_cb.into_body(), 32768).await.unwrap().to_vec()).unwrap();
+    assert!(wc_html.contains("tcrs_live_"));
+
     gh_srv.abort();
 }
