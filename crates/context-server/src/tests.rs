@@ -2011,7 +2011,7 @@ async fn postgres_github_pr_merge_webhook() {
     )
     .await;
     assert_eq!(st1, 201, "{r1}");
-    let task1_id = r1["task"]["task_id"].as_str().unwrap().to_owned();
+    let task1_id = r1["task_id"].as_str().unwrap().to_owned();
 
     let (st2, r2) = http(
         &app,
