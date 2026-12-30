@@ -985,3 +985,111 @@ pub async fn cleanup_idempotency_keys(db: &PgPool, ttl_hours: i32) -> Result<u64
     .await?;
     Ok(res.rows_affected())
 }
+
+pub async fn complete_tasks_for_merged_pr(
+    db: &PgPool,
+    project_slug: &str,
+    branch: &str,
+    summary: &str,
+    commit_hash: Option<&str>,
+    merged_at: &str,
+) -> Result<Vec<String>> {
+    let mut branch = branch.to_owned();
+    clean(&mut branch, 128)?;
+    require(!matches!(branch.as_str(), "main" | "master" | "develop"))?;
+    let mut summary = summary.to_owned();
+    clean(&mut summary, 300)?;
+    require(!merged_at.trim().is_empty())?;
+    let commit = match commit_hash {
+        Some(h) if matches!(h.len(), 40 | 64) && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some(h.to_ascii_lowercase())
+        }
+        _ => None,
+    };
+    let verification_level = if commit.is_some() {
+        "COMMIT_VERIFIED"
+    } else {
+        "SELF_REPORTED"
+    };
+
+    let mut tx = db.begin().await?;
+    sqlx::query("SET LOCAL TIME ZONE 'UTC'")
+        .execute(&mut *tx)
+        .await?;
+    let Some((project_id, mut ctx_ver, state)): Option<(Uuid, i64, String)> = sqlx::query_as(
+        "SELECT id, context_version, recovery_state
+         FROM projects WHERE slug=$1 FOR NO KEY UPDATE",
+    )
+    .bind(project_slug)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Err(error(404, "PROJECT_NOT_FOUND"));
+    };
+    if state != "NORMAL" {
+        return Err(error(503, "PROJECT_RECONCILING"));
+    }
+
+    let matched: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, display_id FROM tasks
+         WHERE project_id=$1
+           AND status IN ('IN_PROGRESS', 'PAUSED', 'STALE')
+           AND git_branch=$2
+           AND started_at <= $3::timestamptz
+         ORDER BY id
+         FOR UPDATE",
+    )
+    .bind(project_id)
+    .bind(&branch)
+    .bind(merged_at)
+    .fetch_all(&mut *tx)
+    .await?;
+    if matched.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let mut completed_ids = Vec::with_capacity(matched.len());
+    for (task_id, display_id) in matched {
+        ctx_ver += 1;
+        sqlx::query(
+            "UPDATE tasks
+             SET status='COMPLETED', version=version+1, summary=$3, commit_hash=$4,
+                 verification_level=$5, updated_at=statement_timestamp(),
+                 last_heartbeat_at=statement_timestamp(), completed_at=statement_timestamp()
+             WHERE project_id=$1 AND id=$2",
+        )
+        .bind(project_id)
+        .bind(task_id)
+        .bind(&summary)
+        .bind(&commit)
+        .bind(verification_level)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE task_scopes SET is_active=false WHERE project_id=$1 AND task_id=$2")
+            .bind(project_id)
+            .bind(task_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO task_events(project_id,task_id,actor_member_id,event_type,context_version,payload,created_at)
+             SELECT project_id,id,NULL,'TASK_COMPLETED',$3,
+                    jsonb_build_object('task',task,'source','github_pr_merge'),statement_timestamp()
+             FROM task_snapshot WHERE project_id=$1 AND id=$2",
+        )
+        .bind(project_id)
+        .bind(task_id)
+        .bind(ctx_ver)
+        .execute(&mut *tx)
+        .await?;
+        completed_ids.push(display_id);
+    }
+    sqlx::query(
+        "UPDATE projects SET context_version=$2, updated_at=statement_timestamp() WHERE id=$1",
+    )
+    .bind(project_id)
+    .bind(ctx_ver)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(completed_ids)
+}

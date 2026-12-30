@@ -13,6 +13,7 @@ use context_server::{
     MIGRATIONS, RateLimiter, allowed_origins, authenticate, init_logging, max_connections,
     oauth::{self, OAuthConfig},
     pepper,
+    webhook::{self, WebhookConfig},
 };
 use rmcp::{
     ServerHandler,
@@ -263,6 +264,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "github oauth enabled for mcp"
         );
     }
+    let webhook_cfg = WebhookConfig::from_env().map(Arc::new);
+    if let Some(ref cfg) = webhook_cfg {
+        tracing::info!(
+            project = %cfg.project,
+            allowed_repo = ?cfg.allowed_repo,
+            "github pr merge webhook enabled"
+        );
+    }
     let app = app_with_oauth(
         pool.clone(),
         pepper(),
@@ -270,6 +279,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         RateLimiter::new(),
         S3Config::from_env().map(Arc::new),
         oauth_cfg,
+        webhook_cfg,
         extra_instructions(),
     );
     let addr = std::env::var("HUGINN_BIND").unwrap_or_else(|_| "127.0.0.1:18765".into());
@@ -420,9 +430,10 @@ fn app_with_s3(
     limiter: RateLimiter,
     s3: Option<Arc<S3Config>>,
 ) -> Router {
-    app_with_oauth(pool, secret, origins, limiter, s3, None, None)
+    app_with_oauth(pool, secret, origins, limiter, s3, None, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn app_with_oauth(
     pool: PgPool,
     secret: Option<String>,
@@ -430,6 +441,7 @@ fn app_with_oauth(
     limiter: RateLimiter,
     s3: Option<Arc<S3Config>>,
     oauth_cfg: Option<Arc<OAuthConfig>>,
+    webhook_cfg: Option<Arc<WebhookConfig>>,
     extra_instructions: Option<String>,
 ) -> Router {
     let auth_ready = secret.is_some()
@@ -462,7 +474,10 @@ fn app_with_oauth(
         )
         .with_state(pool.clone());
     if let (Some(cfg), Some(pepper_arc)) = (oauth_cfg, secret_arc) {
-        router = router.merge(oauth::router(pool, pepper_arc, cfg));
+        router = router.merge(oauth::router(pool.clone(), pepper_arc, cfg));
+    }
+    if let Some(cfg) = webhook_cfg {
+        router = router.merge(webhook::router(pool, cfg));
     }
     router
 }
