@@ -1558,6 +1558,7 @@ async fn postgres_github_oauth_flow() {
         None,
         Some(cfg),
         None,
+        None,
     );
 
     // 1. Unauthenticated /mcp returns 401 with WWW-Authenticate resource_metadata
@@ -1949,4 +1950,365 @@ fn extra_instructions_appended_when_non_empty() {
         combined.as_ref(),
         format!("{BASE_INSTRUCTIONS}\n\nSync team docs on complete.")
     );
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database via DATABASE_URL"]
+async fn postgres_github_pr_merge_webhook() {
+    use axum::body::{Body, to_bytes};
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+
+    let db = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    MIGRATIONS.run(&db).await.unwrap();
+    let slug = format!("wh-{}", Uuid::new_v4().simple());
+    let pepper = "0123456789abcdef0123456789abcdef";
+    let wh_secret = "fedcba9876543210fedcba9876543210";
+    let key = bootstrap(&db, pepper, &slug, "alice", "Alice".into(), "ADMIN")
+        .await
+        .unwrap();
+    let bob = bootstrap(&db, pepper, &slug, "bob", "Bob".into(), "MEMBER")
+        .await
+        .unwrap();
+    let wh_cfg = Arc::new(WebhookConfig {
+        secret: Arc::from(wh_secret),
+        project: slug.clone(),
+        allowed_repo: Some("Cov4w/jobscord".into()),
+    });
+    let app = app_with_oauth(
+        db.clone(),
+        Some(pepper.into()),
+        HashSet::new(),
+        RateLimiter::new(),
+        None,
+        None,
+        Some(wh_cfg),
+        None,
+    );
+
+    let sign = |body: &[u8]| -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(wh_secret.as_bytes()).unwrap();
+        mac.update(body);
+        format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+    };
+
+    // Start two tasks on different branches
+    let (st1, r1) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/tasks/start"),
+        &key,
+        "wh-start-1",
+        json!({
+            "feature_key": "auth-login",
+            "feature_title": "로그인 구현",
+            "agent_client": "codex",
+            "git_branch": "feat/auth-login",
+            "scope": [{"type": "PATH", "path": "src/auth"}]
+        }),
+    )
+    .await;
+    assert_eq!(st1, 201, "{r1}");
+    let task1_id = r1["task"]["task_id"].as_str().unwrap().to_owned();
+
+    let (st2, r2) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/tasks/start"),
+        &bob,
+        "wh-start-2",
+        json!({
+            "feature_key": "ui-home",
+            "feature_title": "홈 화면",
+            "agent_client": "claude",
+            "git_branch": "feat/ui-home",
+            "scope": [{"type": "PATH", "path": "src/ui"}]
+        }),
+    )
+    .await;
+    assert_eq!(st2, 201, "{r2}");
+
+    // 1. Invalid signature -> 401
+    let body_bad = br#"{"action":"closed"}"#;
+    let res_401 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/webhooks/github")
+                .header("x-github-event", "pull_request")
+                .header("x-hub-signature-256", "sha256=0000")
+                .body(Body::from(body_bad.as_slice()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_401.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Oversized body (> 256 KiB) -> 413
+    let huge = vec![b'a'; 256 * 1024 + 1];
+    let res_413 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/webhooks/github")
+                .header("x-github-event", "pull_request")
+                .header("x-hub-signature-256", "sha256=0000")
+                .body(Body::from(huge))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 3. Wrong repository -> 403
+    let wrong_repo = serde_json::to_vec(&json!({
+        "action": "closed",
+        "repository": {"id": 999, "full_name": "evil/repo"},
+        "pull_request": {
+            "number": 9,
+            "merged": true,
+            "title": "hijack",
+            "head": {"ref": "feat/auth-login", "repo": {"id": 999}},
+            "merge_commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+    }))
+    .unwrap();
+    let res_403 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/webhooks/github")
+                .header("x-github-event", "pull_request")
+                .header("x-hub-signature-256", sign(&wrong_repo))
+                .body(Body::from(wrong_repo))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_403.status(), StatusCode::FORBIDDEN);
+
+    // 4. Fork PR with same branch name -> ignored
+    let fork_payload = serde_json::to_vec(&json!({
+        "action": "closed",
+        "repository": {"id": 100, "full_name": "cov4w/jobscord"},
+        "pull_request": {
+            "number": 11,
+            "merged": true,
+            "title": "fork pr",
+            "head": {"ref": "feat/auth-login", "repo": {"id": 200}},
+            "merge_commit_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+    }))
+    .unwrap();
+    let res_fork = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/webhooks/github")
+                .header("x-github-event", "pull_request")
+                .header("x-hub-signature-256", sign(&fork_payload))
+                .body(Body::from(fork_payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_fork.status(), StatusCode::OK);
+    let fork_json: Value =
+        serde_json::from_slice(&to_bytes(res_fork.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(fork_json["reason"], json!("fork_pr"));
+
+    // 5a. Missing merged_at on merged PR -> 400 INVALID_INPUT
+    let missing_ts = serde_json::to_vec(&json!({
+        "action": "closed",
+        "repository": {"id": 100, "full_name": "cov4w/jobscord"},
+        "pull_request": {
+            "number": 10,
+            "merged": true,
+            "title": "missing merged_at",
+            "head": {"ref": "feat/auth-login", "repo": {"id": 100}},
+            "merge_commit_sha": "cccccccccccccccccccccccccccccccccccccccc"
+        }
+    }))
+    .unwrap();
+    let res_400 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/webhooks/github")
+                .header("x-github-event", "pull_request")
+                .header("x-hub-signature-256", sign(&missing_ts))
+                .body(Body::from(missing_ts))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_400.status(), StatusCode::BAD_REQUEST);
+
+    // 5b. CHECK constraint rejects NULL-actor TASK_COMPLETED without source='github_pr_merge'
+    let bad_evt = sqlx::query(
+        "INSERT INTO task_events(project_id,task_id,actor_member_id,event_type,context_version,payload)
+         SELECT project_id,id,NULL,'TASK_COMPLETED',999,'{}'::jsonb
+         FROM tasks WHERE display_id=$1 AND project_id=(SELECT id FROM projects WHERE slug=$2)",
+    )
+    .bind(&task1_id)
+    .bind(&slug)
+    .execute(&db)
+    .await;
+    assert!(bad_evt.is_err());
+
+    // 5c. Stale/replayed merged_at before task started_at -> does NOT complete newer task
+    let old_merge = serde_json::to_vec(&json!({
+        "action": "closed",
+        "repository": {"id": 100, "full_name": "cov4w/jobscord"},
+        "pull_request": {
+            "number": 10,
+            "merged": true,
+            "title": "old pr on reused branch",
+            "merged_at": "2020-01-01T00:00:00Z",
+            "head": {"ref": "feat/auth-login", "repo": {"id": 100}},
+            "merge_commit_sha": "cccccccccccccccccccccccccccccccccccccccc"
+        }
+    }))
+    .unwrap();
+    let res_old = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/webhooks/github")
+                .header("x-github-event", "pull_request")
+                .header("x-hub-signature-256", sign(&old_merge))
+                .body(Body::from(old_merge))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_old.status(), StatusCode::OK);
+    let old_json: Value =
+        serde_json::from_slice(&to_bytes(res_old.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(old_json["completed_tasks"], json!([]));
+
+    // 6. Valid merged PR -> auto-completes feat/auth-login, writes audit event, increments context_version
+    let before_ver: i64 = sqlx::query_scalar("SELECT context_version FROM projects WHERE slug=$1")
+        .bind(&slug)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let merge_payload = serde_json::to_vec(&json!({
+        "action": "closed",
+        "repository": {"id": 100, "full_name": "cov4w/jobscord"},
+        "pull_request": {
+            "number": 12,
+            "merged": true,
+            "title": "feat: 로그인 API 구현",
+            "merged_at": "2099-01-01T00:00:00Z",
+            "head": {"ref": "feat/auth-login", "repo": {"id": 100}},
+            "merge_commit_sha": "abcdef0123456789abcdef0123456789abcdef01"
+        }
+    }))
+    .unwrap();
+    let res_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/webhooks/github")
+                .header("x-github-event", "pull_request")
+                .header("x-hub-signature-256", sign(&merge_payload))
+                .body(Body::from(merge_payload.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_ok.status(), StatusCode::OK);
+    let ok_json: Value =
+        serde_json::from_slice(&to_bytes(res_ok.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(ok_json["completed_tasks"], json!([task1_id]));
+
+    let after_ver: i64 = sqlx::query_scalar("SELECT context_version FROM projects WHERE slug=$1")
+        .bind(&slug)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(after_ver, before_ver + 1);
+    let evt_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task_events te JOIN projects p ON p.id=te.project_id
+         WHERE p.slug=$1 AND te.event_type='TASK_COMPLETED'
+           AND te.actor_member_id IS NULL AND te.payload->>'source'='github_pr_merge'",
+    )
+    .bind(&slug)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(evt_count, 1);
+
+    // Duplicate delivery is idempotent (0 completed)
+    let res_dup = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/webhooks/github")
+                .header("x-github-event", "pull_request")
+                .header("x-hub-signature-256", sign(&merge_payload))
+                .body(Body::from(merge_payload.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_dup.status(), StatusCode::OK);
+    let dup_json: Value =
+        serde_json::from_slice(&to_bytes(res_dup.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(dup_json["completed_tasks"], json!([]));
+
+    // 7. Reconciling project -> 503 PROJECT_RECONCILING
+    sqlx::query("UPDATE projects SET recovery_state='RECONCILING' WHERE slug=$1")
+        .bind(&slug)
+        .execute(&db)
+        .await
+        .unwrap();
+    let res_503 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/webhooks/github")
+                .header("x-github-event", "pull_request")
+                .header("x-hub-signature-256", sign(&merge_payload))
+                .body(Body::from(merge_payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+    sqlx::query("UPDATE projects SET recovery_state='NORMAL' WHERE slug=$1")
+        .bind(&slug)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // 8. Bob can now reserve src/auth without 409 CONFLICT, while feat/ui-home stays IN_PROGRESS
+    let (st3, r3) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/tasks/start"),
+        &bob,
+        "wh-start-3",
+        json!({
+            "feature_key": "auth-refresh",
+            "feature_title": "토큰 갱신",
+            "agent_client": "claude",
+            "git_branch": "feat/auth-refresh",
+            "scope": [{"type": "PATH", "path": "src/auth"}]
+        }),
+    )
+    .await;
+    assert_eq!(st3, 201, "{r3}");
 }
