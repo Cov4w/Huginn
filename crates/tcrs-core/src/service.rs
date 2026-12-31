@@ -126,6 +126,20 @@ impl Command {
                 ))?;
                 (&mut x.project_id, Some(&x.idempotency_key))
             }
+            Self::PostNote(x) => {
+                require(matches!(x.kind.as_str(), "REQUEST" | "SHARE" | "NOTICE"))?;
+                clean(&mut x.title, 120)?;
+                clean(&mut x.body, 500)?;
+                if let Some(ttl) = x.ttl_hours {
+                    require((1..=720).contains(&ttl))?;
+                }
+                (&mut x.project_id, Some(&x.idempotency_key))
+            }
+            Self::AckNote(x) => {
+                require(!x.note_id.is_empty() && !x.note_id.chars().any(unsafe_char))?;
+                (&mut x.project_id, Some(&x.idempotency_key))
+            }
+            Self::ListNotes(x) => (&mut x.project_id, None),
         };
         a.authorize(project.take().as_deref())?;
         if let Some(k) = key {
@@ -248,6 +262,27 @@ pub async fn execute_with_s3(
             .await?;
             tx.commit().await?;
             return Ok((200, body));
+        }
+        if matches!(cmd, Command::PostNote(_) | Command::AckNote(_)) {
+            let note_status = match &cmd {
+                Command::PostNote(x) => notes::post(&mut tx, a, x, &mut body).await?,
+                Command::AckNote(x) => notes::ack(&mut tx, a, x, &mut body).await?,
+                _ => unreachable!(),
+            };
+            sqlx::query(
+                "INSERT INTO idempotency_keys(project_id,member_id,key,request_hash,response_status,response_body)
+                 VALUES($1,$2,$3,$4,$5,$6)",
+            )
+            .bind(a.project)
+            .bind(a.member)
+            .bind(key)
+            .bind(hash)
+            .bind(note_status as i16)
+            .bind(&body)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok((note_status, body));
         }
         let patterns = soft_patterns(&p.soft_conflict_patterns);
         let (id, event, overridden, override_reason, receipt_note) = match &cmd {
@@ -491,6 +526,7 @@ pub async fn execute_with_s3(
             Command::Context(_) | Command::List(_) => {
                 context::page(&mut tx, a, &p, s3, cmd, &mut body).await?
             }
+            Command::ListNotes(x) => notes::list(&mut tx, a, &p, &x, &mut body).await?,
             _ => unreachable!(),
         }
     }
