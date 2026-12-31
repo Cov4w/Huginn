@@ -2312,3 +2312,351 @@ async fn postgres_github_pr_merge_webhook() {
     .await;
     assert_eq!(st3, 201, "{r3}");
 }
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database via DATABASE_URL"]
+async fn postgres_team_notes_lifecycle() {
+    let db = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    MIGRATIONS.run(&db).await.unwrap();
+    let slug = format!("notes-{}", Uuid::new_v4().simple());
+    let other_slug = format!("notes-other-{}", Uuid::new_v4().simple());
+    let pepper = "0123456789abcdef0123456789abcdef";
+
+    let admin_key = bootstrap(&db, pepper, &slug, "admin1", "Admin".into(), "ADMIN")
+        .await
+        .unwrap();
+    let bob_key = bootstrap(&db, pepper, &slug, "bob1", "Bob".into(), "MEMBER")
+        .await
+        .unwrap();
+    let carol_key = bootstrap(&db, pepper, &slug, "carol1", "Carol".into(), "MEMBER")
+        .await
+        .unwrap();
+    let ro_key = bootstrap(&db, pepper, &slug, "ro1", "Viewer".into(), "READONLY")
+        .await
+        .unwrap();
+    let _outsider = bootstrap(
+        &db,
+        pepper,
+        &other_slug,
+        "out1",
+        "Outsider".into(),
+        "MEMBER",
+    )
+    .await
+    .unwrap();
+
+    let bob_id: Uuid = sqlx::query_scalar("SELECT id FROM members WHERE external_key='bob1'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let ro_id: Uuid = sqlx::query_scalar("SELECT id FROM members WHERE external_key='ro1'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let outsider_id: Uuid = sqlx::query_scalar("SELECT id FROM members WHERE external_key='out1'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+
+    let app = app(db.clone(), Some(pepper.into()));
+
+    // 1. READONLY cannot post_note (403)
+    let (st, _) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes"),
+        &ro_key,
+        "note-ro-1",
+        json!({"kind": "SHARE", "title": "hi", "body": "blocked"}),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // 2. Invalid target UUID -> 400; READONLY or outsider target -> 404
+    let (st, _) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes"),
+        &admin_key,
+        "note-bad-uuid",
+        json!({"kind": "REQUEST", "title": "t", "body": "b", "target_member_id": "not-a-uuid"}),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    for (k, tid) in [("note-ro-target", ro_id), ("note-out-target", outsider_id)] {
+        let (st, r) = http(
+            &app,
+            "POST",
+            &format!("/api/v1/projects/{slug}/notes"),
+            &admin_key,
+            k,
+            json!({"kind": "REQUEST", "title": "t", "body": "b", "target_member_id": tid}),
+        )
+        .await;
+        assert_eq!(st, 404, "{r}");
+    }
+
+    // 3. Post broadcast NOTICE (by MEMBER Carol) + directed REQUEST (Admin -> Bob)
+    let notice = tool(
+        &app,
+        &carol_key,
+        "post_note",
+        json!({
+            "idempotency_key": "note-notice-1",
+            "kind": "NOTICE",
+            "title": "배포 공지",
+            "body": "오늘 저녁 v2.1 배포 예정입니다."
+        }),
+    )
+    .await;
+    let notice_id = notice["note_id"].as_str().unwrap().to_owned();
+    assert_eq!(notice["_trust_boundary"], tcrs_core::TRUST);
+
+    // Idempotent replay returns same note_id; conflicting payload returns 422
+    let (st_rep, r_rep) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes"),
+        &carol_key,
+        "note-notice-1",
+        json!({"kind": "NOTICE", "title": "배포 공지", "body": "오늘 저녁 v2.1 배포 예정입니다."}),
+    )
+    .await;
+    assert_eq!(st_rep, 201);
+    assert_eq!(r_rep["note_id"], notice_id);
+
+    let (st_422, _) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes"),
+        &carol_key,
+        "note-notice-1",
+        json!({"kind": "NOTICE", "title": "다른 제목", "body": "conflict"}),
+    )
+    .await;
+    assert_eq!(st_422, 422);
+
+    let (st_req, req_note) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes"),
+        &admin_key,
+        "note-req-bob-1",
+        json!({
+            "kind": "REQUEST",
+            "title": "ERD 확인 요청",
+            "body": "documents 테이블 스키마 확인 부탁드립니다.",
+            "target_member_id": bob_id
+        }),
+    )
+    .await;
+    assert_eq!(st_req, 201, "{req_note}");
+    let req_id = req_note["note_id"].as_str().unwrap().to_owned();
+
+    // 4. get_context open_notes_count matches default list_notes (Bob=2, Carol=1, Admin=1)
+    let bob_ctx = tool(&app, &bob_key, "get_context", json!({})).await;
+    assert_eq!(bob_ctx["open_notes_count"], 2);
+    let bob_list = tool(&app, &bob_key, "list_notes", json!({})).await;
+    assert_eq!(bob_list["count"], 2);
+    assert_eq!(bob_list["notes"].as_array().unwrap().len(), 2);
+    assert_eq!(bob_list["_trust_boundary"], tcrs_core::TRUST);
+
+    let admin_ctx = tool(&app, &admin_key, "get_context", json!({})).await;
+    assert_eq!(admin_ctx["open_notes_count"], 1); // only broadcast; sent note not counted
+    let admin_sent = tool(
+        &app,
+        &admin_key,
+        "list_notes",
+        json!({"include_sent": true}),
+    )
+    .await;
+    assert_eq!(admin_sent["notes"].as_array().unwrap().len(), 2);
+
+    // 5. Cursor pagination (limit=1)
+    let page1 = tool(&app, &bob_key, "list_notes", json!({"limit": 1})).await;
+    assert_eq!(page1["has_more"], true);
+    let cur = page1["next_cursor"].as_str().unwrap();
+    let page2 = tool(
+        &app,
+        &bob_key,
+        "list_notes",
+        json!({"limit": 1, "cursor": cur}),
+    )
+    .await;
+    assert_eq!(page2["notes"].as_array().unwrap().len(), 1);
+    assert_ne!(page1["notes"][0]["note_id"], page2["notes"][0]["note_id"]);
+
+    // 6. Ack permissions:
+    // - Bob cannot ack Carol's broadcast notice (403)
+    let (st_forbid, _) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes/{notice_id}/ack"),
+        &bob_key,
+        "ack-bob-notice",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_forbid, 403);
+
+    // - REST path/body note_id mismatch -> 400
+    let (st_mis, _) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes/{req_id}/ack"),
+        &bob_key,
+        "ack-mismatch",
+        json!({"note_id": notice_id}),
+    )
+    .await;
+    assert_eq!(st_mis, 400);
+
+    // - Carol cannot ack Admin->Bob directed request (403)
+    let (st_c_forbid, _) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes/{req_id}/ack"),
+        &carol_key,
+        "ack-carol-bobreq",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_c_forbid, 403);
+
+    // - Bob acks directed request -> 200 (response does NOT echo title/body)
+    let (st_ack, ack_res) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes/{req_id}/ack"),
+        &bob_key,
+        "ack-bob-req-1",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_ack, 200, "{ack_res}");
+    assert_eq!(ack_res["note_id"], req_id);
+    assert!(ack_res.get("body").is_none());
+
+    // - Idempotent replay of ack_note returns 200 with same acked_at
+    let (st_ack_rep, ack_rep) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes/{req_id}/ack"),
+        &bob_key,
+        "ack-bob-req-1",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_ack_rep, 200);
+    assert_eq!(ack_rep["acked_at"], ack_res["acked_at"]);
+
+    // - Unauthorized Carol still gets 403 (not 409) on already-acked note
+    let (st_c_after, _) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes/{req_id}/ack"),
+        &carol_key,
+        "ack-carol-after",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_c_after, 403);
+
+    // - Second ack with new key -> 409 NOTE_ALREADY_ACKED
+    let (st_dup, _) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes/{req_id}/ack"),
+        &bob_key,
+        "ack-bob-req-2",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_dup, 409);
+
+    // - Admin can close Carol's broadcast notice -> 200
+    let (st_adm, _) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes/{notice_id}/ack"),
+        &admin_key,
+        "ack-admin-notice",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_adm, 200);
+
+    // 7. Expired note -> 409 NOTE_EXPIRED
+    let (st_exp_post, exp_note) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes"),
+        &bob_key,
+        "note-exp-1",
+        json!({"kind": "SHARE", "title": "expiring", "body": "soon", "ttl_hours": 1}),
+    )
+    .await;
+    assert_eq!(st_exp_post, 201);
+    let exp_id = Uuid::parse_str(exp_note["note_id"].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE team_notes SET created_at = NOW() - interval '2 hours', expires_at = NOW() - interval '1 hour' WHERE id = $1")
+        .bind(exp_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (st_exp_ack, exp_err) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes/{exp_id}/ack"),
+        &bob_key,
+        "ack-exp-1",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_exp_ack, 409, "{exp_err}");
+    assert_eq!(exp_err["error"]["code"], "NOTE_EXPIRED");
+
+    // 8. Per-author 20 open note limit -> 21st returns 409 NOTE_LIMIT_EXCEEDED
+    for i in 0..20 {
+        let (st_i, r_i) = http(
+            &app,
+            "POST",
+            &format!("/api/v1/projects/{slug}/notes"),
+            &carol_key,
+            &format!("note-cap-{i:02}"),
+            json!({"kind": "SHARE", "title": format!("s{i}"), "body": "ok"}),
+        )
+        .await;
+        assert_eq!(st_i, 201, "{r_i}");
+    }
+    let (st_21, r_21) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes"),
+        &carol_key,
+        "note-cap-20",
+        json!({"kind": "SHARE", "title": "overflow", "body": "no"}),
+    )
+    .await;
+    assert_eq!(st_21, 409, "{r_21}");
+    assert_eq!(r_21["error"]["code"], "NOTE_LIMIT_EXCEEDED");
+
+    // 9. RECONCILING blocks post_note with 503
+    sqlx::query("UPDATE projects SET recovery_state='RECONCILING' WHERE slug=$1")
+        .bind(&slug)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (st_503, _) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes"),
+        &bob_key,
+        "note-rec-1",
+        json!({"kind": "SHARE", "title": "t", "body": "b"}),
+    )
+    .await;
+    assert_eq!(st_503, 503);
+}

@@ -146,7 +146,7 @@ pub async fn page(
     .bind(pos.updated)
     .bind(pos.id)
     .bind(version == p.context_version)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
     body["context_version"] = json!(version);
     body["pagination"] =
@@ -170,6 +170,9 @@ pub async fn page(
             })
             .unwrap_or(Value::Null);
         body["backup_age_minutes"] = Value::Null;
+        if q.cursor.is_none() && q.as_of_context_version.is_none() {
+            body["open_notes_count"] = json!(notes::count_open(db, a, now).await?);
+        }
     } else {
         body["tasks"] = json!([])
     }

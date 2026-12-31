@@ -50,6 +50,9 @@ CLI는 발급 직후에만 표준 출력으로 키를 전달합니다. 위 예�
 | update_task | PATCH /tasks/{task_id} | heartbeat_only, status, add_scopes, remove_scopes, git_branch |
 | complete_task | POST /tasks/{task_id}/complete | summary 필수. changed_files 최대 200개, git_branch, commit_hash, test_result 선택 |
 | cancel_task | POST /tasks/{task_id}/cancel | termination_reason과 cancel_reason 필수 |
+| post_note | POST /notes | 범위 예약 없는 팀 요청·공유·공지 등록 (target_member_id 생략 시 전체 브로드캐스트, 작성자당 미확인 최대 20건) |
+| ack_note | POST /notes/{note_id}/ack | 노트 확인·종료 (전체 브로드캐스트는 작성자·ADMIN만 종료 가능) |
+| list_notes | GET /notes | 본인 수신 및 전체 미확인 노트 조회 (include_acked, include_sent, limit, cursor 지원) |
 
 ```sh
 base=http://127.0.0.1:18765/api/v1/projects/project-tcrs-main
@@ -80,7 +83,7 @@ cargo run --offline --locked -p context-server
 
 ## 운영 문서 및 구현 현황
 
-Phase 0~4 전체(원자적 작업 예약·충돌 검사·STALE/Soft Conflict·키 수명주기·Rate Limit·독립 `backup-worker` S3/R2 및 `rclone` 백엔드 선택·읽기 전용 Fallback·복구 대조·MCP OAuth 2.1 GitHub 로그인·GitHub PR Merge 웹훅 자동 완료·CI 통합 테스트)가 구현·검증되어 있습니다.
+Phase 0~4 전체(원자적 작업 예약·충돌 검사·STALE/Soft Conflict·키 수명주기·Rate Limit·독립 `backup-worker` S3/R2 및 `rclone` 백엔드 선택·읽기 전용 Fallback·복구 대조·MCP OAuth 2.1 GitHub 로그인·GitHub PR Merge 웹훅 자동 완료·`team_notes` 비동기 핸드오프/공지·CI 통합 테스트)가 구현·검증되어 있습니다.
 
 - [설계 명세서 v1.0](docs/TCRS_Architecture_Spec_v1.0.md) · [협업 규칙 (AGENTS.md)](AGENTS.md) · [브랜치 전략](docs/GIT_BRANCH_STRATEGY.md)
 - [운영 런북](docs/OPERATIONS_RUNBOOK.md) · [MCP/Hook 설정 템플릿](docs/HOOK_TEMPLATES.md) · [환경변수 예시](.env.example) · [Caddy 리버스 프록시 템플릿](deploy/Caddyfile.example)

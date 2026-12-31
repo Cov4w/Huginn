@@ -1,6 +1,8 @@
 mod context;
+mod notes;
 pub mod s3;
 mod service;
+pub use notes::cleanup_expired_notes;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -189,6 +191,27 @@ input!(RecoveryState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rotate_epoch: Option<bool>,
 });
+input!(PostNote {
+    project_id: Option<String>,
+    idempotency_key: String,
+    kind: String,
+    title: String,
+    body: String,
+    target_member_id: Option<String>,
+    ttl_hours: Option<i32>,
+});
+input!(AckNote {
+    project_id: Option<String>,
+    idempotency_key: String,
+    note_id: String,
+});
+input!(ListNotes {
+    project_id: Option<String>,
+    include_acked: Option<bool>,
+    include_sent: Option<bool>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+});
 
 #[derive(Serialize, Deserialize)]
 pub enum Command {
@@ -202,6 +225,9 @@ pub enum Command {
     Cancel(Cancel),
     ReconcileTask(ReconcileTask),
     RecoveryState(RecoveryState),
+    PostNote(PostNote),
+    AckNote(AckNote),
+    ListNotes(ListNotes),
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Debug)]
