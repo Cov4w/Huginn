@@ -2360,7 +2360,12 @@ async fn postgres_team_notes_lifecycle() {
         .await
         .unwrap();
 
-    let app = app(db.clone(), Some(pepper.into()));
+    let app = app_with_limiter(
+        db.clone(),
+        Some(pepper.into()),
+        HashSet::new(),
+        RateLimiter::with_bursts(100.0, 100.0),
+    );
 
     // 1. READONLY cannot post_note (403)
     let (st, _) = http(
