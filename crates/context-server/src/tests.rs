@@ -2665,3 +2665,170 @@ async fn postgres_team_notes_lifecycle() {
     .await;
     assert_eq!(st_503, 503);
 }
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database via DATABASE_URL"]
+async fn postgres_admin_stats() {
+    let db = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    MIGRATIONS.run(&db).await.unwrap();
+    let slug = format!("stats-{}", Uuid::new_v4().simple());
+    let pepper = "0123456789abcdef0123456789abcdef";
+
+    // Two members with the same display_name to verify grouping by member_id
+    let m1_key = bootstrap(&db, pepper, &slug, "s-m1", "SameName".into(), "ADMIN")
+        .await
+        .unwrap();
+    let m2_key = bootstrap(&db, pepper, &slug, "s-m2", "SameName".into(), "MEMBER")
+        .await
+        .unwrap();
+
+    // 1. Empty project: counts are 0, rates/durations are None, no divide-by-zero
+    let empty = context_server::stats::project_stats(&db, &slug, None)
+        .await
+        .unwrap();
+    assert_eq!(empty.tasks.total, 0);
+    assert!(empty.tasks.pr_webhook_rate_pct.is_none());
+    assert!(empty.tasks.lead_time_median_minutes.is_none());
+    assert_eq!(empty.notes.total, 0);
+    assert_eq!(empty.members.len(), 2);
+
+    let app = app(db.clone(), Some(pepper.into()));
+
+    // 2. Start & PR-merge-complete 1 task for m1, and start 1 active task for m2
+    let (st1, r1) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/tasks/start"),
+        &m1_key,
+        "stats-start-1",
+        json!({
+            "feature_key": "stats-feat-1",
+            "feature_title": "PR 완료 작업",
+            "agent_client": "codex",
+            "git_branch": "feat/stats-1",
+            "scope": [{"type": "PATH", "path": "src/a"}]
+        }),
+    )
+    .await;
+    assert_eq!(st1, 201, "{r1}");
+    let completed = tcrs_core::complete_tasks_for_merged_pr(
+        &db,
+        &slug,
+        "feat/stats-1",
+        "PR #1 merged: stats",
+        Some("abcdef0123456789abcdef0123456789abcdef01"),
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    assert_eq!(completed.len(), 1);
+
+    let (st2, r2) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/tasks/start"),
+        &m2_key,
+        "stats-start-2",
+        json!({
+            "feature_key": "stats-feat-2",
+            "feature_title": "진행중 작업",
+            "agent_client": "claude",
+            "git_branch": "feat/stats-2",
+            "scope": [{"type": "PATH", "path": "src/b"}]
+        }),
+    )
+    .await;
+    assert_eq!(st2, 201, "{r2}");
+
+    // 3. Post 2 notes (1 acked, 1 open)
+    let (sn1, n1) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes"),
+        &m1_key,
+        "stats-note-1",
+        json!({"kind": "NOTICE", "title": "공지", "body": "내용"}),
+    )
+    .await;
+    assert_eq!(sn1, 201, "{n1}");
+    let n1_id = n1["note_id"].as_str().unwrap();
+    let (sa1, _) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes/{n1_id}/ack"),
+        &m1_key,
+        "stats-ack-1",
+        json!({}),
+    )
+    .await;
+    assert_eq!(sa1, 200);
+
+    let (sn2, _) = http(
+        &app,
+        "POST",
+        &format!("/api/v1/projects/{slug}/notes"),
+        &m2_key,
+        "stats-note-2",
+        json!({"kind": "SHARE", "title": "공유", "body": "내용"}),
+    )
+    .await;
+    assert_eq!(sn2, 201);
+
+    // 4. Insert backup_history rows (RUNNING should not reduce success rate; FAILED should)
+    let bid_prefix = Uuid::new_v4().simple().to_string();
+    sqlx::query(
+        "INSERT INTO backup_history(backup_id, started_at, completed_at, status)
+         VALUES ($1, NOW() - interval '2 hours', NOW() - interval '1 hour', 'SUCCESS'),
+                ($2, NOW() - interval '30 minutes', NOW() - interval '29 minutes', 'FAILED'),
+                ($3, NOW() - interval '10 minutes', NULL, 'RUNNING')",
+    )
+    .bind(format!("{bid_prefix}-ok"))
+    .bind(format!("{bid_prefix}-fail"))
+    .bind(format!("{bid_prefix}-run"))
+    .execute(&db)
+    .await
+    .unwrap();
+
+    // Also backdate task 2 beyond 7-day window to verify --days boundary filtering
+    sqlx::query(
+        "UPDATE tasks SET started_at = NOW() - interval '10 days'
+         WHERE project_id = (SELECT id FROM projects WHERE slug = $1)
+           AND feature_key = 'stats-feat-2'",
+    )
+    .bind(&slug)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let s7 = context_server::stats::project_stats(&db, &slug, Some(7))
+        .await
+        .unwrap();
+    assert_eq!(s7.tasks.total, 1);
+    assert_eq!(s7.tasks.pr_webhook_completed, 1);
+    assert_eq!(s7.tasks.pr_webhook_rate_pct, Some(100.0));
+
+    let s = context_server::stats::project_stats(&db, &slug, None)
+        .await
+        .unwrap();
+    assert_eq!(s.tasks.total, 2);
+    assert_eq!(s.tasks.pr_webhook_completed, 1);
+    assert_eq!(s.tasks.pr_webhook_rate_pct, Some(100.0));
+    assert_eq!(s.notes.total, 2);
+    assert_eq!(s.notes.open, 1);
+    assert_eq!(s.notes.acked, 1);
+    assert_eq!(s.members.len(), 2); // homonyms kept separate by member_id
+    assert!(s.backups.succeeded >= 1);
+    assert!(s.backups.failed >= 1);
+    assert!(s.backups.running >= 1);
+    let expected_rate =
+        (s.backups.succeeded as f64) * 100.0 / ((s.backups.succeeded + s.backups.failed) as f64);
+    assert!((s.backups.success_rate_pct.unwrap() - expected_rate).abs() < 1e-6);
+    assert!(s.backups.latest_succeeded_at.is_some());
+
+    let md = context_server::stats::render_markdown(&s);
+    assert!(md.contains(&slug));
+    assert!(md.contains("SameName"));
+    assert!(md.contains("PR Merge Auto-Completed"));
+}

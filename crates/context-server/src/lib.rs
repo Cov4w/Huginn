@@ -21,6 +21,7 @@ use tracing::{
 use uuid::Uuid;
 
 pub mod oauth;
+pub mod stats;
 pub mod webhook;
 
 pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");

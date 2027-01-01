@@ -1,6 +1,6 @@
 use context_server::{
     MIGRATIONS, bootstrap, issue_key, pepper, recovery_begin_all, recovery_complete, revoke_key,
-    rotate_key,
+    rotate_key, stats,
 };
 use sqlx::PgPool;
 
@@ -10,7 +10,8 @@ const USAGE: &str = "Usage:
   tcrs-admin key revoke PROJECT_SLUG KEY_PREFIX
   tcrs-admin key rotate PROJECT_SLUG MEMBER_KEY LABEL [EXPIRES_DAYS]
   tcrs-admin recovery begin-all
-  tcrs-admin recovery complete PROJECT_SLUG";
+  tcrs-admin recovery complete PROJECT_SLUG
+  tcrs-admin stats PROJECT_SLUG [--days N] [--json]";
 
 fn parse_days(raw: Option<&String>) -> Result<Option<i32>, &'static str> {
     match raw {
@@ -22,12 +23,61 @@ fn parse_days(raw: Option<&String>) -> Result<Option<i32>, &'static str> {
     }
 }
 
+fn parse_stats_args(args: &[String]) -> Result<(&str, Option<i32>, bool), &'static str> {
+    let Some(slug) = args.get(1).map(String::as_str) else {
+        return Err(USAGE);
+    };
+    if slug.is_empty() || slug.starts_with('-') {
+        return Err(USAGE);
+    }
+    let mut days = None;
+    let mut as_json = false;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--days" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(USAGE);
+                };
+                let parsed = val.parse::<i32>().map_err(|_| "INVALID_DAYS")?;
+                if !(1..=365).contains(&parsed) {
+                    return Err("INVALID_DAYS");
+                }
+                days = Some(parsed);
+                i += 2;
+            }
+            _ => return Err(USAGE),
+        }
+    }
+    Ok((slug, days, as_json))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), &'static str> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let db = PgPool::connect(&std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL required")?)
         .await
         .map_err(|_| "database unavailable")?;
+
+    // Run read-only stats BEFORE MIGRATIONS.run so read-only DB roles are supported.
+    if args.first().map(String::as_str) == Some("stats") {
+        let (slug, days, as_json) = parse_stats_args(&args)?;
+        let report = stats::project_stats(&db, slug, days)
+            .await
+            .map_err(|e| e.code)?;
+        if as_json {
+            let out = serde_json::to_string_pretty(&report).map_err(|_| "SERIALIZE_FAILED")?;
+            println!("{out}");
+        } else {
+            print!("{}", stats::render_markdown(&report));
+        }
+        return Ok(());
+    }
+
     MIGRATIONS.run(&db).await.map_err(|_| "migration failed")?;
 
     match args.first().map(String::as_str) {
@@ -80,4 +130,31 @@ async fn main() -> Result<(), &'static str> {
         _ => return Err(USAGE),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_stats_args_validates_flags() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_stats_args(&s(&["stats", "jobscord"])),
+            Ok(("jobscord", None, false))
+        );
+        assert_eq!(
+            parse_stats_args(&s(&["stats", "jobscord", "--days", "30", "--json"])),
+            Ok(("jobscord", Some(30), true))
+        );
+        assert_eq!(
+            parse_stats_args(&s(&["stats", "jobscord", "--days", "0"])),
+            Err("INVALID_DAYS")
+        );
+        assert_eq!(
+            parse_stats_args(&s(&["stats", "jobscord", "--days", "366"])),
+            Err("INVALID_DAYS")
+        );
+        assert_eq!(parse_stats_args(&s(&["stats", "--json"])), Err(USAGE));
+    }
 }

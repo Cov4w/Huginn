@@ -78,6 +78,7 @@ cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 cargo test --offline --locked --workspace
 cargo test --offline --locked --workspace -- --ignored
 cargo run --offline --locked -p context-server --bin tcrs-admin -- bootstrap project-tcrs-main alice Alice ADMIN
+cargo run --offline --locked -p context-server --bin tcrs-admin -- stats project-tcrs-main --days 30
 cargo run --offline --locked -p context-server
 ```
 
