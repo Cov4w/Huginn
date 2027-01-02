@@ -119,3 +119,47 @@ docker compose --profile backup run --rm backup-worker --once --backend rclone -
    - 미인증/폐기 키 요청 `401` (OAuth 활성 시 `WWW-Authenticate` 헤더 포함), 타 프로젝트 요청 `403`
    - `https://<domain>/health`, `/ready`, `/api/v1/projects/{slug}/admin/*` 외부 차단 (`403`)
    - 관리 경로(SSH, `tcrs-admin`, 내부 `/ready`)는 Tailscale 등 내부망으로만 접근 가능함을 확인
+
+---
+
+## 6. 보안 하드닝 (v2.4 — 최소 권한 DB 계정 · R2 키 분리 · 협업자 회수)
+
+### 6.1 PostgreSQL 최소 권한 계정 분리
+1. 소유자 계정으로 `huginn_app`(DML 전용)과 `huginn_backup`(백업 전용)을 생성하고 최소 권한만 부여합니다:
+   ```sql
+   CREATE ROLE huginn_app LOGIN PASSWORD '<strong-app-pw>' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+   CREATE ROLE huginn_backup LOGIN PASSWORD '<strong-backup-pw>' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+
+   GRANT CONNECT ON DATABASE huginn TO huginn_app, huginn_backup;
+   GRANT USAGE ON SCHEMA public TO huginn_app, huginn_backup;
+
+   -- context-server (huginn_app)
+   GRANT SELECT ON _sqlx_migrations, task_snapshot TO huginn_app;
+   GRANT SELECT, INSERT ON project_members, api_credentials, task_events, oauth_clients TO huginn_app;
+   GRANT SELECT, INSERT, UPDATE ON projects, tasks TO huginn_app;
+   GRANT SELECT, INSERT, UPDATE (display_name) ON members TO huginn_app;
+   GRANT SELECT, INSERT, DELETE ON idempotency_keys TO huginn_app;
+   GRANT SELECT, INSERT, UPDATE, DELETE ON task_scopes, team_notes, oauth_auth_requests TO huginn_app;
+   GRANT USAGE ON SEQUENCE task_events_id_seq TO huginn_app;
+
+   -- backup-worker (huginn_backup)
+   GRANT SELECT ON ALL TABLES IN SCHEMA public TO huginn_backup;
+   GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO huginn_backup;
+   GRANT INSERT, UPDATE ON backup_history TO huginn_backup;
+   ```
+2. `.env`에 `APP_DATABASE_URL`, `BACKUP_DATABASE_URL`, `HUGINN_SKIP_MIGRATIONS=true`를 설정하고 재시작합니다.
+3. 이후 스키마 마이그레이션·관리 명령(`tcrs-admin migrate`, `key revoke-member`, `bootstrap` 등)은 `huginn_app` 계정이 아닌 **소유자 `DATABASE_URL`을 명시해 실행**합니다:
+   ```sh
+   docker compose exec -T -e DATABASE_URL="postgres://huginn:${POSTGRES_PASSWORD}@postgres/huginn" context-server tcrs-admin migrate
+   ```
+
+### 6.2 R2(S3) Read/Write 토큰 분리
+- Cloudflare R2에서 `Object Read Only` 토큰을 별도 발급해 `.env`의 `S3_READ_ACCESS_KEY_ID`와 `S3_READ_SECRET_ACCESS_KEY`에 **쌍으로** 설정합니다. (`context-server`에는 읽기 전용 키만 주입되며 `backup-worker`는 기존 Write 토큰을 유지합니다.)
+
+### 6.3 협업자 제외(오프보딩) 시 토큰 즉시 회수
+1. GitHub 저장소에서 해당 협업자의 쓰기 권한을 먼저 제거합니다.
+2. 소유자 `DATABASE_URL`로 아래 명령을 실행해 해당 프로젝트의 활성 키와 미교환 OAuth 코드를 원자적으로 일괄 폐기합니다(타 프로젝트 영향 없음):
+   ```sh
+   docker compose exec -T -e DATABASE_URL="postgres://huginn:${POSTGRES_PASSWORD}@postgres/huginn" context-server tcrs-admin key revoke-member <project_slug> <member_external_key>
+   ```
+3. 진행 중이던 OAuth 콜백이 끝난 뒤 1회 재실행해 `revoked_keys=0 deleted_oauth_codes=0`임을 확인합니다.

@@ -29,12 +29,70 @@ impl std::fmt::Debug for S3Config {
     }
 }
 
+fn non_empty(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn resolve_read_credentials(
+    read_id: Option<String>,
+    read_secret: Option<String>,
+    fallback_id: Option<String>,
+    fallback_secret: Option<String>,
+) -> Option<(String, String)> {
+    match (non_empty(read_id), non_empty(read_secret)) {
+        (Some(id), Some(sec)) => Some((id, sec)),
+        (None, None) => non_empty(fallback_id).zip(non_empty(fallback_secret)),
+        _ => None,
+    }
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 impl S3Config {
     pub fn from_env() -> Option<Self> {
         let endpoint = std::env::var("S3_ENDPOINT").ok()?;
         let bucket = std::env::var("S3_BUCKET").ok()?;
         let access_key_id = std::env::var("S3_ACCESS_KEY_ID").ok()?;
         let secret_access_key = std::env::var("S3_SECRET_ACCESS_KEY").ok()?;
+        let region = std::env::var("S3_REGION")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "auto".into());
+        let ttl = std::env::var("S3_FALLBACK_TTL_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(86_400)
+            .clamp(60, 604_800);
+        Self::new(
+            endpoint,
+            bucket,
+            region,
+            access_key_id,
+            secret_access_key,
+            ttl,
+        )
+        .ok()
+    }
+
+    /// Read-only S3 config for `context-server` presigned GET URLs.
+    /// Uses `S3_READ_ACCESS_KEY_ID` + `S3_READ_SECRET_ACCESS_KEY` if both are set;
+    /// falls back to `S3_ACCESS_KEY_ID` + `S3_SECRET_ACCESS_KEY` only when both read vars are unset.
+    pub fn from_env_for_read() -> Option<Self> {
+        let endpoint = std::env::var("S3_ENDPOINT").ok()?;
+        let bucket = std::env::var("S3_BUCKET").ok()?;
+        let (access_key_id, secret_access_key) = resolve_read_credentials(
+            std::env::var("S3_READ_ACCESS_KEY_ID").ok(),
+            std::env::var("S3_READ_SECRET_ACCESS_KEY").ok(),
+            std::env::var("S3_ACCESS_KEY_ID").ok(),
+            std::env::var("S3_SECRET_ACCESS_KEY").ok(),
+        )?;
         let region = std::env::var("S3_REGION")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -69,7 +127,9 @@ impl S3Config {
         let access_key_id = access_key_id.trim().to_owned();
         let secret_access_key = secret_access_key.trim().to_owned();
         let parsed = Url::parse(&endpoint).map_err(|_| "INVALID_S3_ENDPOINT")?;
-        if !matches!(parsed.scheme(), "http" | "https")
+        let scheme_ok =
+            parsed.scheme() == "https" || (parsed.scheme() == "http" && is_loopback_host(&parsed));
+        if !scheme_ok
             || parsed.host_str().is_none()
             || !parsed.username().is_empty()
             || parsed.password().is_some()
@@ -343,6 +403,8 @@ mod tests {
             "https://acct.r2.cloudflarestorage.com/extra/path",
             "https://acct.r2.cloudflarestorage.com?foo=bar",
             "https://acct.r2.cloudflarestorage.com#frag",
+            "http://acct.r2.cloudflarestorage.com",
+            "http://10.0.0.1:9000",
         ] {
             assert!(
                 S3Config::new(
@@ -357,5 +419,64 @@ mod tests {
                 "{bad}"
             );
         }
+        for ok in [
+            "http://127.0.0.1:9000",
+            "http://localhost:9000",
+            "http://[::1]:9000",
+            "https://acct.r2.cloudflarestorage.com",
+        ] {
+            assert!(
+                S3Config::new(
+                    ok.into(),
+                    "b".into(),
+                    "auto".into(),
+                    "k".into(),
+                    "s".into(),
+                    3600
+                )
+                .is_ok(),
+                "{ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_credentials_require_full_pair_or_both_empty() {
+        assert_eq!(
+            resolve_read_credentials(
+                Some("r-id".into()),
+                Some("r-sec".into()),
+                Some("w-id".into()),
+                Some("w-sec".into()),
+            ),
+            Some(("r-id".into(), "r-sec".into()))
+        );
+        assert_eq!(
+            resolve_read_credentials(
+                Some("".into()),
+                None,
+                Some("w-id".into()),
+                Some("w-sec".into()),
+            ),
+            Some(("w-id".into(), "w-sec".into()))
+        );
+        assert_eq!(
+            resolve_read_credentials(
+                Some("r-id".into()),
+                Some("".into()),
+                Some("w-id".into()),
+                Some("w-sec".into()),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_read_credentials(
+                None,
+                Some("r-sec".into()),
+                Some("w-id".into()),
+                Some("w-sec".into()),
+            ),
+            None
+        );
     }
 }

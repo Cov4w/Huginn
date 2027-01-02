@@ -1,13 +1,15 @@
 use context_server::{
     MIGRATIONS, bootstrap, issue_key, pepper, recovery_begin_all, recovery_complete, revoke_key,
-    rotate_key, stats,
+    revoke_member_keys, rotate_key, stats,
 };
 use sqlx::PgPool;
 
 const USAGE: &str = "Usage:
+  tcrs-admin migrate
   tcrs-admin bootstrap PROJECT_SLUG MEMBER_KEY DISPLAY_NAME ADMIN|MEMBER|READONLY
   tcrs-admin key issue PROJECT_SLUG MEMBER_KEY LABEL [EXPIRES_DAYS]
   tcrs-admin key revoke PROJECT_SLUG KEY_PREFIX
+  tcrs-admin key revoke-member PROJECT_SLUG MEMBER_KEY
   tcrs-admin key rotate PROJECT_SLUG MEMBER_KEY LABEL [EXPIRES_DAYS]
   tcrs-admin recovery begin-all
   tcrs-admin recovery complete PROJECT_SLUG
@@ -81,6 +83,9 @@ async fn main() -> Result<(), &'static str> {
     MIGRATIONS.run(&db).await.map_err(|_| "migration failed")?;
 
     match args.first().map(String::as_str) {
+        Some("migrate") if args.len() == 1 => {
+            println!("migrated");
+        }
         Some("bootstrap") => {
             let [_, slug, member, name, role] = args.as_slice() else {
                 return Err(USAGE);
@@ -113,6 +118,12 @@ async fn main() -> Result<(), &'static str> {
                     .await
                     .map_err(|e| e.code)?;
                 println!("revoked");
+            }
+            Some("revoke-member") if args.len() == 4 => {
+                let (keys, codes) = revoke_member_keys(&db, &args[2], &args[3])
+                    .await
+                    .map_err(|e| e.code)?;
+                println!("revoked_keys={keys} deleted_oauth_codes={codes}");
             }
             _ => return Err(USAGE),
         },

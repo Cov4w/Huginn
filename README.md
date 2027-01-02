@@ -84,7 +84,7 @@ cargo run --offline --locked -p context-server
 
 ## 운영 문서 및 구현 현황
 
-Phase 0~4 전체(원자적 작업 예약·충돌 검사·STALE/Soft Conflict·키 수명주기·Rate Limit·독립 `backup-worker` S3/R2 및 `rclone` 백엔드 선택·읽기 전용 Fallback·복구 대조·MCP OAuth 2.1 GitHub 로그인·GitHub PR Merge 웹훅 자동 완료·`team_notes` 비동기 핸드오프/공지·CI 통합 테스트)가 구현·검증되어 있습니다.
+Phase 0~4 전체(원자적 작업 예약·충돌 검사·STALE/Soft Conflict·키 수명주기·Rate Limit·독립 `backup-worker` S3/R2 및 `rclone` 백엔드 선택·읽기 전용 Fallback·복구 대조·MCP OAuth 2.1 GitHub 로그인·GitHub PR Merge 웹훅 자동 완료·`team_notes` 비동기 핸드오프/공지·`tcrs-admin stats` 운영 통계·최소 권한 DB/R2 분리 및 멤버 키 일괄 폐기·CI 통합 테스트)가 구현·검증되어 있습니다.
 
 - [설계 명세서 v1.0](docs/TCRS_Architecture_Spec_v1.0.md) · [협업 규칙 (AGENTS.md)](AGENTS.md) · [브랜치 전략](docs/GIT_BRANCH_STRATEGY.md)
 - [운영 런북](docs/OPERATIONS_RUNBOOK.md) · [MCP/Hook 설정 템플릿](docs/HOOK_TEMPLATES.md) · [환경변수 예시](.env.example) · [Caddy 리버스 프록시 템플릿](deploy/Caddyfile.example)

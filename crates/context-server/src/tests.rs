@@ -1549,6 +1549,7 @@ async fn postgres_github_oauth_flow() {
         allowed_users: HashSet::new(),
         github_oauth_base: format!("http://{gh_addr}"),
         github_api_base: format!("http://{gh_addr}"),
+        token_ttl_days: 30,
     });
     let app = app_with_oauth(
         db,
@@ -2831,4 +2832,206 @@ async fn postgres_admin_stats() {
     assert!(md.contains(&slug));
     assert!(md.contains("SameName"));
     assert!(md.contains("PR Merge Auto-Completed"));
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database via DATABASE_URL"]
+async fn postgres_security_hardening_v24() {
+    let db_url = std::env::var("DATABASE_URL").unwrap();
+    let db = PgPool::connect(&db_url).await.unwrap();
+    MIGRATIONS.run(&db).await.unwrap();
+
+    // 1. verify_migrations_applied passes on fully migrated DB
+    context_server::verify_migrations_applied(&db)
+        .await
+        .unwrap();
+
+    // 2. revoke_member_keys revokes target-project keys + unexchanged OAuth codes only
+    let slug_a = format!("sec-a-{}", Uuid::new_v4().simple());
+    let slug_b = format!("sec-b-{}", Uuid::new_v4().simple());
+    let pepper = "0123456789abcdef0123456789abcdef";
+    let ext = format!("gh:{}", Uuid::new_v4().as_u128() % 1_000_000_000);
+
+    let key_a1 = bootstrap(&db, pepper, &slug_a, &ext, "Offboard".into(), "MEMBER")
+        .await
+        .unwrap();
+    let key_a2 = issue_key(&db, pepper, &slug_a, &ext, "second".into(), Some(7))
+        .await
+        .unwrap();
+    let key_b = bootstrap(&db, pepper, &slug_b, &ext, "Offboard".into(), "MEMBER")
+        .await
+        .unwrap();
+
+    // Seed an unexchanged OAuth auth request for slug_a and slug_b
+    let cid = format!("cli-{}", Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO oauth_clients(client_id, client_name, redirect_uris)
+         VALUES ($1, 'test', ARRAY['http://127.0.0.1/cb'])",
+    )
+    .bind(&cid)
+    .execute(&db)
+    .await
+    .unwrap();
+    for (st_val, s) in [
+        (format!("st-a-{}", Uuid::new_v4().simple()), &slug_a),
+        (format!("st-b-{}", Uuid::new_v4().simple()), &slug_b),
+    ] {
+        sqlx::query(
+            "INSERT INTO oauth_auth_requests(
+                state, client_id, redirect_uri, code_challenge, project_slug,
+                auth_code, github_login, consumed, expires_at
+             ) VALUES ($1, $2, 'http://127.0.0.1/cb', 'chal', $3, $4, $5, FALSE, NOW() + interval '5 minutes')",
+        )
+        .bind(&st_val)
+        .bind(&cid)
+        .bind(s)
+        .bind(format!("code-{st_val}"))
+        .bind(&ext)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    let (revoked_keys, deleted_codes) = context_server::revoke_member_keys(&db, &slug_a, &ext)
+        .await
+        .unwrap();
+    assert_eq!(revoked_keys, 2);
+    assert_eq!(deleted_codes, 1);
+
+    // Both keys in slug_a are now rejected; key in slug_b still authenticates
+    assert!(authenticate(&db, pepper, &key_a1).await.is_err());
+    assert!(authenticate(&db, pepper, &key_a2).await.is_err());
+    assert!(authenticate(&db, pepper, &key_b).await.is_ok());
+    let b_codes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM oauth_auth_requests WHERE project_slug=$1 AND github_login=$2",
+    )
+    .bind(&slug_b)
+    .bind(&ext)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(b_codes, 1);
+
+    // 3. Least-privilege non-superuser role check (huginn_app DML-only + verify_migrations_applied)
+    let role_name = format!("huginn_app_{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let role_pw = "huginn_test_role_pw_12345";
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {role_name} LOGIN PASSWORD '{role_pw}' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+         GRANT USAGE ON SCHEMA public TO {role_name};
+         GRANT SELECT ON _sqlx_migrations, task_snapshot TO {role_name};
+         GRANT SELECT, INSERT ON project_members, api_credentials, task_events, oauth_clients TO {role_name};
+         GRANT SELECT, INSERT, UPDATE ON projects, tasks TO {role_name};
+         GRANT SELECT, INSERT, UPDATE (display_name) ON members TO {role_name};
+         GRANT SELECT, INSERT, DELETE ON idempotency_keys TO {role_name};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON task_scopes, team_notes, oauth_auth_requests TO {role_name};
+         GRANT USAGE ON SEQUENCE task_events_id_seq TO {role_name};"
+    )))
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let mut parsed = url::Url::parse(&db_url).unwrap();
+    parsed.set_username(&role_name).unwrap();
+    parsed.set_password(Some(role_pw)).unwrap();
+    let app_pool = PgPool::connect(parsed.as_str()).await.unwrap();
+
+    context_server::verify_migrations_applied(&app_pool)
+        .await
+        .unwrap();
+    // DDL must fail under least-privilege role
+    assert!(
+        sqlx::query("CREATE TABLE should_fail_ddl (id INT)")
+            .execute(&app_pool)
+            .await
+            .is_err()
+    );
+    // Normal app task + note operations succeed under least-privilege role
+    let app_router = app(app_pool.clone(), Some(pepper.into()));
+    let (st_s, rs) = http(
+        &app_router,
+        "POST",
+        &format!("/api/v1/projects/{slug_b}/tasks/start"),
+        &key_b,
+        "lp-start-1",
+        json!({
+            "feature_key": "lp-check",
+            "feature_title": "최소권한 확인",
+            "agent_client": "codex",
+            "scope": [{"type": "PATH", "path": "src/lp"}]
+        }),
+    )
+    .await;
+    assert_eq!(st_s, 201, "{rs}");
+    let (st_n, rn) = http(
+        &app_router,
+        "POST",
+        &format!("/api/v1/projects/{slug_b}/notes"),
+        &key_b,
+        "lp-note-1",
+        json!({"kind": "SHARE", "title": "lp", "body": "ok"}),
+    )
+    .await;
+    assert_eq!(st_n, 201, "{rn}");
+
+    app_pool.close().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role_name};
+         REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM {role_name};
+         REVOKE USAGE ON SCHEMA public FROM {role_name};
+         DROP ROLE {role_name};"
+    )))
+    .execute(&db)
+    .await
+    .unwrap();
+
+    // 4. Least-privilege backup role check (SELECT all + backup_history INSERT/UPDATE; no tasks UPDATE)
+    let bak_role = format!("huginn_bak_{}", &Uuid::new_v4().simple().to_string()[..8]);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {bak_role} LOGIN PASSWORD '{role_pw}' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+         GRANT USAGE ON SCHEMA public TO {bak_role};
+         GRANT SELECT ON ALL TABLES IN SCHEMA public TO {bak_role};
+         GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {bak_role};
+         GRANT INSERT, UPDATE ON backup_history TO {bak_role};"
+    )))
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let mut bak_parsed = url::Url::parse(&db_url).unwrap();
+    bak_parsed.set_username(&bak_role).unwrap();
+    bak_parsed.set_password(Some(role_pw)).unwrap();
+    let bak_pool = PgPool::connect(bak_parsed.as_str()).await.unwrap();
+    let bid = format!("bak-lp-{}", Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO backup_history(backup_id, started_at, status) VALUES ($1, NOW(), 'RUNNING')",
+    )
+    .bind(&bid)
+    .execute(&bak_pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE backup_history SET status='SUCCESS', completed_at=NOW() WHERE backup_id=$1",
+    )
+    .bind(&bid)
+    .execute(&bak_pool)
+    .await
+    .unwrap();
+    // Backup role must NOT be able to mutate tasks
+    assert!(
+        sqlx::query("UPDATE tasks SET summary='tampered' WHERE project_id=$1")
+            .bind(Uuid::new_v4())
+            .execute(&bak_pool)
+            .await
+            .is_err()
+    );
+    bak_pool.close().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {bak_role};
+         REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM {bak_role};
+         REVOKE USAGE ON SCHEMA public FROM {bak_role};
+         DROP ROLE {bak_role};"
+    )))
+    .execute(&db)
+    .await
+    .unwrap();
 }
