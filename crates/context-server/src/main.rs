@@ -12,7 +12,7 @@ use axum::{
 use context_server::{
     MIGRATIONS, RateLimiter, allowed_origins, authenticate, init_logging, max_connections,
     oauth::{self, OAuthConfig},
-    pepper,
+    pepper, verify_migrations_applied,
     webhook::{self, WebhookConfig},
 };
 use rmcp::{
@@ -287,7 +287,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .connect(&url)
         .await?;
-    MIGRATIONS.run(&pool).await?;
+    if std::env::var("HUGINN_SKIP_MIGRATIONS").as_deref() == Ok("true") {
+        verify_migrations_applied(&pool)
+            .await
+            .map_err(|e| format!("schema verification failed: {e}"))?;
+        tracing::info!("verified applied database migrations (HUGINN_SKIP_MIGRATIONS=true)");
+    } else {
+        MIGRATIONS.run(&pool).await?;
+    }
 
     let oauth_cfg = OAuthConfig::from_env().map(Arc::new);
     if let Some(ref cfg) = oauth_cfg {
@@ -311,7 +318,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pepper(),
         allowed_origins(),
         RateLimiter::new(),
-        S3Config::from_env().map(Arc::new),
+        S3Config::from_env_for_read().map(Arc::new),
         oauth_cfg,
         webhook_cfg,
         extra_instructions(),

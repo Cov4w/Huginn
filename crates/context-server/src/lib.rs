@@ -26,6 +26,36 @@ pub mod webhook;
 
 pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
+/// Verify that all embedded migrations are applied with `success = true` and matching checksums.
+/// Used when `HUGINN_SKIP_MIGRATIONS=true` under a non-owner DML-only database role.
+pub async fn verify_migrations_applied(db: &PgPool) -> std::result::Result<(), String> {
+    let rows: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as("SELECT version, success, checksum FROM _sqlx_migrations")
+            .fetch_all(db)
+            .await
+            .map_err(|e| format!("failed to read _sqlx_migrations: {e}"))?;
+    let applied: HashMap<i64, (bool, Vec<u8>)> =
+        rows.into_iter().map(|(v, s, c)| (v, (s, c))).collect();
+    for m in MIGRATIONS.iter() {
+        match applied.get(&m.version) {
+            Some((true, cs)) if cs.as_slice() == m.checksum.as_ref() => {}
+            Some((false, _)) => {
+                return Err(format!("migration {} is marked failed", m.version));
+            }
+            Some((true, _)) => {
+                return Err(format!("migration {} checksum mismatch", m.version));
+            }
+            None => {
+                return Err(format!(
+                    "migration {} ({}) has not been applied; run tcrs-admin migrate first",
+                    m.version, m.description
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn max_connections() -> u32 {
     parse_max_connections(std::env::var("DATABASE_MAX_CONNECTIONS").ok().as_deref())
 }
@@ -471,6 +501,61 @@ pub async fn revoke_key(db: &PgPool, slug: &str, key_prefix: &str) -> Result<()>
             Err(error(409, "AMBIGUOUS_KEY_PREFIX"))
         }
     }
+}
+
+/// Revoke all active API keys for a member within a single project and delete any
+/// unexchanged OAuth authorization codes for that member in the same project lock.
+/// Does NOT touch global `members.is_active` so other projects are unaffected.
+pub async fn revoke_member_keys(db: &PgPool, slug: &str, external_key: &str) -> Result<(u64, u64)> {
+    let mut key = external_key.to_owned();
+    clean(&mut key, 64)?;
+    let mut tx = db.begin().await?;
+    sqlx::query("SET LOCAL TIME ZONE 'UTC'")
+        .execute(&mut *tx)
+        .await?;
+    // Match oauth::token_endpoint lock order (oauth_auth_requests -> projects) to avoid deadlocks.
+    let deleted_codes = sqlx::query(
+        "DELETE FROM oauth_auth_requests
+         WHERE project_slug = $1 AND github_login = $2 AND consumed = FALSE",
+    )
+    .bind(slug)
+    .bind(&key)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let Some(project_id): Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM projects WHERE slug = $1 FOR NO KEY UPDATE")
+            .bind(slug)
+            .fetch_optional(&mut *tx)
+            .await?
+    else {
+        return Err(error(404, "PROJECT_NOT_FOUND"));
+    };
+    let Some(member_id): Option<Uuid> = sqlx::query_scalar(
+        "SELECT pm.member_id
+         FROM project_members pm
+         JOIN members m ON m.id = pm.member_id
+         WHERE pm.project_id = $1 AND m.external_key = $2",
+    )
+    .bind(project_id)
+    .bind(&key)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Err(error(404, "MEMBER_NOT_FOUND"));
+    };
+    let revoked_keys = sqlx::query(
+        "UPDATE api_credentials
+         SET revoked_at = statement_timestamp()
+         WHERE project_id = $1 AND member_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(project_id)
+    .bind(member_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok((revoked_keys, deleted_codes))
 }
 
 /// Zero-downtime rotation: issues a new key immediately and caps existing active keys

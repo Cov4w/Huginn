@@ -20,10 +20,15 @@ use std::{
 };
 use url::Url;
 
-const TOKEN_TTL_DAYS: i32 = 30;
-const TOKEN_TTL_SECS: u64 = (TOKEN_TTL_DAYS as u64) * 86_400;
+const DEFAULT_TOKEN_TTL_DAYS: i32 = 30;
 const STATE_COOKIE: &str = "huginn_oauth_state";
 const WEB_CONNECT_SENTINEL: &str = "__web_connect__";
+
+pub fn parse_token_ttl_days(raw: Option<&str>) -> i32 {
+    raw.and_then(|s| s.trim().parse::<i32>().ok())
+        .map(|d| d.clamp(1, 30))
+        .unwrap_or(DEFAULT_TOKEN_TTL_DAYS)
+}
 
 #[derive(Clone, Debug)]
 pub struct OAuthConfig {
@@ -35,6 +40,7 @@ pub struct OAuthConfig {
     pub allowed_users: HashSet<String>,
     pub github_oauth_base: String,
     pub github_api_base: String,
+    pub token_ttl_days: i32,
 }
 
 impl OAuthConfig {
@@ -89,6 +95,8 @@ impl OAuthConfig {
             .map(|s| s.trim().trim_end_matches('/').to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "https://api.github.com".into());
+        let token_ttl_days =
+            parse_token_ttl_days(std::env::var("HUGINN_OAUTH_TOKEN_TTL_DAYS").ok().as_deref());
         Some(Self {
             public_base_url,
             github_client_id,
@@ -98,7 +106,12 @@ impl OAuthConfig {
             allowed_users,
             github_oauth_base,
             github_api_base,
+            token_ttl_days,
         })
+    }
+
+    pub fn token_ttl_secs(&self) -> u64 {
+        (self.token_ttl_days.clamp(1, 30) as u64) * 86_400
     }
 
     pub fn resource_metadata_url(&self) -> String {
@@ -448,11 +461,12 @@ async fn web_connect(State(st): State<OAuthState>) -> Response {
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Connect Huginn MCP</title></head>\
          <body style=\"font-family:system-ui,sans-serif;max-width:520px;margin:48px auto;padding:0 16px;line-height:1.5\">\
          <h2>Connect Huginn MCP</h2>\
-         <p>Sign in with GitHub to issue your personal 30-day Bearer token for <strong>{project}</strong> (for Antigravity CLI, Gemini CLI, or any header-based MCP client).</p>\
+         <p>Sign in with GitHub to issue your personal {days}-day Bearer token for <strong>{project}</strong> (for Antigravity CLI, Gemini CLI, or any header-based MCP client).</p>\
          <form method=\"POST\" action=\"/oauth/authorize/confirm\">\
          <input type=\"hidden\" name=\"state\" value=\"{state}\">\
          <button type=\"submit\" style=\"padding:10px 18px;font-size:15px;cursor:pointer\">Continue with GitHub</button>\
          </form></body></html>",
+        days = st.cfg.token_ttl_days,
         project = html_escape(&st.cfg.default_project),
         state = html_escape(&internal_state),
     );
@@ -900,7 +914,7 @@ async fn github_callback(
             &project_slug,
             &external_key,
             display_name.clone(),
-            TOKEN_TTL_DAYS,
+            st.cfg.token_ttl_days,
         )
         .await
         {
@@ -949,7 +963,7 @@ async fn github_callback(
             name = html_escape(&display_name),
             ext = html_escape(&external_key),
             proj = html_escape(&project_slug),
-            days = TOKEN_TTL_DAYS,
+            days = st.cfg.token_ttl_days,
             snippet = html_escape(&snippet),
         );
         return (
@@ -1176,7 +1190,7 @@ async fn exchange_token(State(st): State<OAuthState>, headers: HeaderMap, body: 
         &project_slug,
         &github_login,
         github_name,
-        TOKEN_TTL_DAYS,
+        st.cfg.token_ttl_days,
     )
     .await
     {
@@ -1209,7 +1223,7 @@ async fn exchange_token(State(st): State<OAuthState>, headers: HeaderMap, body: 
         Json(TokenResponse {
             access_token: raw_token,
             token_type: "Bearer",
-            expires_in: TOKEN_TTL_SECS,
+            expires_in: st.cfg.token_ttl_secs(),
             scope: "mcp",
         }),
     )
@@ -1249,5 +1263,14 @@ mod tests {
             &challenge
         ));
         assert!(!verify_pkce_s256("too-short", &challenge));
+    }
+
+    #[test]
+    fn token_ttl_days_parses_and_clamps() {
+        assert_eq!(parse_token_ttl_days(None), 30);
+        assert_eq!(parse_token_ttl_days(Some("")), 30);
+        assert_eq!(parse_token_ttl_days(Some("0")), 1);
+        assert_eq!(parse_token_ttl_days(Some("7")), 7);
+        assert_eq!(parse_token_ttl_days(Some("90")), 30);
     }
 }
