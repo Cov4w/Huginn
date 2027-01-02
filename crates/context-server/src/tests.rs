@@ -2850,7 +2850,7 @@ async fn postgres_security_hardening_v24() {
     let slug_a = format!("sec-a-{}", Uuid::new_v4().simple());
     let slug_b = format!("sec-b-{}", Uuid::new_v4().simple());
     let pepper = "0123456789abcdef0123456789abcdef";
-    let ext = format!("gh:{}", Uuid::new_v4().as_u128() % 1_000_000_000);
+    let ext = format!("offboard-{}", &Uuid::new_v4().simple().to_string()[..8]);
 
     let key_a1 = bootstrap(&db, pepper, &slug_a, &ext, "Offboard".into(), "MEMBER")
         .await
